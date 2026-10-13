@@ -1,10 +1,12 @@
 """CosyVoice3 inference engine for Apple Silicon MLX."""
 
+import gc
 import logging
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import mlx.core as mx
 import numpy as np
 
 # Ensure config is imported first to set cache directory environment variables
@@ -215,5 +217,10 @@ class CosyVoiceEngine:
             "sample_rate": SAMPLE_RATE,
             "samples": len(combined_audio),
         }
+
+        # Explicitly release intermediate generation references and purge MLX Metal cache
+        del audio_segments, last_result, ref_audio, gen_kwargs
+        gc.collect()
+        mx.clear_cache()
 
         return (SAMPLE_RATE, combined_audio), metrics
