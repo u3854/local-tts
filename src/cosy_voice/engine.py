@@ -1,0 +1,219 @@
+"""CosyVoice3 inference engine for Apple Silicon MLX."""
+
+import logging
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+# Ensure config is imported first to set cache directory environment variables
+from .config import (
+    DEFAULT_MODEL_ID,
+    SAMPLE_RATE,
+    VOICES_DIR,
+)
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a", ".ogg"}
+
+
+class CosyVoiceEngine:
+    """Wrapper around MLX CosyVoice3 TTS model."""
+
+    def __init__(self, model_id: str = DEFAULT_MODEL_ID):
+        self.model_id = model_id
+        self._model = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def load_model(self):
+        """Load and cache the model."""
+        if self._model is None:
+            with self._lock:
+                if self._model is None:
+                    logger.info(f"Loading CosyVoice3 model: {self.model_id}")
+                    from mlx_audio.tts.utils import load_model as mlx_load_model
+
+                    self._model = mlx_load_model(self.model_id)
+                    logger.info("CosyVoice3 model loaded successfully.")
+        return self._model
+
+    def get_transcripts(self) -> Dict[str, str]:
+        """
+        Load transcripts from JSON files (e.g. samples.json, voices.json)
+        or individual .txt companion files in VOICES_DIR.
+        """
+        transcripts: Dict[str, str] = {}
+        if not VOICES_DIR.exists():
+            return transcripts
+
+        # 1. Check for JSON metadata files
+        import json
+
+        for json_file in VOICES_DIR.glob("*.json"):
+            try:
+                with open(json_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        for k, v in data.items():
+                            if isinstance(v, str):
+                                transcripts[k] = v.strip()
+                            elif isinstance(v, dict) and "transcript" in v:
+                                transcripts[k] = str(v["transcript"]).strip()
+            except Exception as e:
+                logger.warning(f"Error reading transcript JSON {json_file}: {e}")
+
+        # 2. Check for companion .txt files (e.g. man-1.txt or man-1.wav.txt)
+        for audio_file in self.list_preset_voices():
+            stem_txt = VOICES_DIR / f"{Path(audio_file).stem}.txt"
+            full_txt = VOICES_DIR / f"{audio_file}.txt"
+
+            for txt_candidate in [stem_txt, full_txt]:
+                if txt_candidate.is_file() and audio_file not in transcripts:
+                    try:
+                        with open(txt_candidate, "r", encoding="utf-8") as f:
+                            content = f.read().strip()
+                            if content:
+                                transcripts[audio_file] = content
+                    except Exception as e:
+                        logger.warning(f"Error reading transcript TXT {txt_candidate}: {e}")
+
+        return transcripts
+
+    def get_transcript_for_voice(self, voice_filename: str) -> Optional[str]:
+        """Get the transcript for a specific voice filename if available."""
+        transcripts = self.get_transcripts()
+        return transcripts.get(voice_filename)
+
+    def list_preset_voices(self) -> List[str]:
+        """Scan the voices/ directory and return all detected audio files."""
+        if not VOICES_DIR.exists():
+            return []
+        voices = [
+            f.name
+            for f in VOICES_DIR.iterdir()
+            if f.is_file() and f.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+        ]
+        voices.sort()
+        return voices
+
+
+    def resolve_reference_audio_path(
+        self,
+        preset_voice: Optional[str] = None,
+        uploaded_audio_path: Optional[str] = None,
+    ) -> Optional[Path]:
+        """Resolve reference audio path from either uploaded file or preset voice."""
+        if uploaded_audio_path and Path(uploaded_audio_path).is_file():
+            return Path(uploaded_audio_path)
+
+        if preset_voice:
+            preset_path = VOICES_DIR / preset_voice
+            if preset_path.is_file():
+                return preset_path
+
+        return None
+
+    def synthesize(
+        self,
+        text: str,
+        ref_audio_path: Optional[str] = None,
+        ref_text: Optional[str] = None,
+        instruct_text: Optional[str] = None,
+        auto_transcribe: bool = False,
+    ) -> Tuple[Tuple[int, np.ndarray], Dict[str, Any]]:
+        """
+        Synthesize speech using CosyVoice3.
+
+        Returns:
+            ((sample_rate, audio_numpy_array), metrics_dict)
+        """
+        if not text or not text.strip():
+            raise ValueError("Input text cannot be empty.")
+
+        if not ref_audio_path:
+            raise ValueError(
+                "Reference audio is required for CosyVoice 3. "
+                "Please upload an audio file or select a preset voice from the 'voices/' directory."
+            )
+
+        ref_path = Path(ref_audio_path)
+        if not ref_path.exists():
+            raise FileNotFoundError(f"Reference audio not found at: {ref_path}")
+
+        # Ensure model is ready
+        model = self.load_model()
+
+        # Load reference audio
+        from mlx_audio.tts.generate import load_audio
+
+        ref_audio = load_audio(
+            str(ref_path),
+            sample_rate=SAMPLE_RATE,
+            volume_normalize=True,
+        )
+
+        gen_kwargs = {
+            "text": text.strip(),
+            "ref_audio": ref_audio,
+            "stt_model": (
+                "mlx-community/whisper-large-v3-turbo-4bit" if auto_transcribe else None
+            ),
+        }
+
+        # Handle mode priority:
+        # If instruct_text is provided, prioritize Instruct Mode (do not pass ref_text,
+        # otherwise mlx-audio bypasses instruct mode and runs standard zero-shot).
+        has_instruct = bool(instruct_text and instruct_text.strip())
+        if has_instruct:
+            gen_kwargs["instruct_text"] = instruct_text.strip()
+        else:
+            resolved_ref_text = (ref_text.strip() if ref_text and ref_text.strip() else None)
+            if not resolved_ref_text:
+                resolved_ref_text = self.get_transcript_for_voice(ref_path.name)
+                if resolved_ref_text:
+                    logger.info(f"Using known transcript for {ref_path.name}")
+            if resolved_ref_text:
+                gen_kwargs["ref_text"] = resolved_ref_text
+
+        audio_segments = []
+        last_result = None
+
+        with self._lock:
+            for result in model.generate(**gen_kwargs):
+                audio_np = np.array(result.audio, dtype=np.float32)
+                audio_segments.append(audio_np)
+                last_result = result
+
+        if not audio_segments:
+            raise RuntimeError("Model did not generate any audio samples.")
+
+        combined_audio = (
+            np.concatenate(audio_segments)
+            if len(audio_segments) > 1
+            else audio_segments[0]
+        )
+
+
+        metrics = {
+            "duration": getattr(last_result, "audio_duration", "00:00.000"),
+            "processing_time": (
+                f"{last_result.processing_time_seconds:.2f}s"
+                if last_result
+                else "N/A"
+            ),
+            "real_time_factor": (
+                f"{last_result.real_time_factor:.2f}x"
+                if last_result
+                else "N/A"
+            ),
+            "sample_rate": SAMPLE_RATE,
+            "samples": len(combined_audio),
+        }
+
+        return (SAMPLE_RATE, combined_audio), metrics

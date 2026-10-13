@@ -1,0 +1,19 @@
+[project]
+name = "cosy-voice"
+version = "0.1.0"
+description = "Self-contained local server for Fun-CosyVoice3-0.5B on Apple Silicon MLX"
+readme = "README.md"
+authors = [
+    { name = "SahaUshnak", email = "ushnaks@cogneus.ai" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "mlx-audio-plus>=0.1.8",
+]
+
+[project.scripts]
+cosy-voice = "cosy_voice:main"
+
+[build-system]
+requires = ["uv_build>=0.12.22,<0.13.0"]
+build-backend = "uv_build"

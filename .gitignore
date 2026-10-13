@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Cache directory
+.cache/
+
+# Audio files
+*.wav
+*.mp3
+*.flac
+*.m4a
+
+# Voices directory (ignore all voice audio and transcript metadata, preserve directory)
+voices/*
+!voices/.gitkeep
