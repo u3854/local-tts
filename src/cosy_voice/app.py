@@ -15,7 +15,11 @@ from .config import (
     DEFAULT_HOST,
     DEFAULT_MODEL_ID,
     DEFAULT_PORT,
+    GRADIO_CACHE_DIR,
     VOICES_DIR,
+    clear_gradio_cache,
+    format_bytes,
+    get_dir_size,
 )
 from .engine import CosyVoiceEngine
 
@@ -49,6 +53,32 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
             return ""
         return engine.get_transcript_for_voice(selected_voice) or ""
 
+
+    def get_cache_status_text(note: Optional[str] = None) -> str:
+        cache_size = format_bytes(get_dir_size(GRADIO_CACHE_DIR))
+        text = f"**Gradio Cache:** `{cache_size}` (`{GRADIO_CACHE_DIR}`)"
+        if note:
+            text += f"\n\n{note}"
+        return text
+
+    def on_clear_gradio_cache():
+        freed_bytes, deleted_count, errors = clear_gradio_cache()
+        freed_str = format_bytes(freed_bytes)
+
+        if errors:
+            gr.Warning(f"Partially cleared Gradio cache ({freed_str} freed). Some items could not be deleted.")
+            note = f"⚠️ *Partially cleared: {freed_str} freed ({len(errors)} items skipped).*"
+        elif deleted_count == 0:
+            gr.Info("Gradio cache is already empty.")
+            note = "ℹ️ *Gradio cache is already empty.*"
+        else:
+            gr.Info(f"Gradio cache cleared successfully! ({freed_str} freed)")
+            note = f"✅ *Cache cleared successfully: {freed_str} freed ({deleted_count} items deleted).*"
+
+        return get_cache_status_text(note)
+
+    def on_refresh_gradio_cache():
+        return get_cache_status_text()
 
     def generate_speech(
         text: str,
@@ -190,6 +220,11 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
                         - **OpenAI Compatible:** `POST /v1/audio/speech`
                         """
                     )
+                    gr.Markdown("---")
+                    cache_status_md = gr.Markdown(value=get_cache_status_text())
+                    with gr.Row():
+                        clear_cache_btn = gr.Button("🗑️ Clear Gradio Cache", size="sm", variant="secondary")
+                        refresh_cache_btn = gr.Button("🔄 Refresh Size", size="sm", variant="secondary")
 
         # Event Handlers
         refresh_btn.click(fn=refresh_voices, outputs=preset_voice_dropdown)
@@ -197,6 +232,15 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
             fn=on_voice_selected,
             inputs=preset_voice_dropdown,
             outputs=ref_text_input,
+        )
+
+        clear_cache_btn.click(
+            fn=on_clear_gradio_cache,
+            outputs=cache_status_md,
+        )
+        refresh_cache_btn.click(
+            fn=on_refresh_gradio_cache,
+            outputs=cache_status_md,
         )
 
         generate_btn.click(
@@ -223,6 +267,19 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
             "model_loaded": engine.is_loaded,
             "preset_voices": engine.list_preset_voices(),
             "cache_dir": str(CACHE_DIR),
+            "gradio_cache_dir": str(GRADIO_CACHE_DIR),
+            "gradio_cache_size": format_bytes(get_dir_size(GRADIO_CACHE_DIR)),
+        }
+
+    @fastapi_app.post("/v1/cache/gradio/clear")
+    async def clear_cache_endpoint():
+        freed_bytes, deleted_count, errors = clear_gradio_cache()
+        return {
+            "status": "success" if not errors else "partial",
+            "freed_bytes": freed_bytes,
+            "freed_readable": format_bytes(freed_bytes),
+            "deleted_count": deleted_count,
+            "errors": errors,
         }
 
     @fastapi_app.post("/v1/audio/speech")

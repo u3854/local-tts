@@ -102,3 +102,12 @@ All temporary data is stored in the project directory:
 ├── torch/              # PyTorch cache
 └── uploads/            # Processed voice files
 ```
+
+### Clearing the Gradio Cache
+You can clear temporary Gradio audio files in `.cache/gradio/` at any time:
+- **In the Web UI**: Under the *Server & Cache Information* accordion, click the **🗑️ Clear Gradio Cache** button.
+- **Via API**:
+```bash
+curl -X POST http://localhost:7860/v1/cache/gradio/clear
+```
+
