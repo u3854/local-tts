@@ -1,14 +1,21 @@
-# CosyVoice 3 MLX Local Server
+# MLX Local TTS Server (CosyVoice 3 & Kokoro-82M)
 
-A self-contained local Text-to-Speech (TTS) and voice-cloning server for [`mlx-community/Fun-CosyVoice3-0.5B-2512-fp16`](https://huggingface.co/mlx-community/Fun-CosyVoice3-0.5B-2512-fp16) on Apple Silicon (MLX).
+A self-contained local Text-to-Speech (TTS) server accelerated by Apple Silicon MLX, supporting both:
+- **Fun-CosyVoice3 (0.5B)**: [`mlx-community/Fun-CosyVoice3-0.5B-2512-fp16`](https://huggingface.co/mlx-community/Fun-CosyVoice3-0.5B-2512-fp16) — Zero-shot voice cloning and cross-lingual TTS conditioned on reference audio.
+- **Kokoro-82M (bf16)**: [`mlx-community/Kokoro-82M-bf16`](https://huggingface.co/mlx-community/Kokoro-82M-bf16) — Ultra-lightweight (~82M parameters, ~160 MB), high-speed synthesis with built-in voice styles (no reference audio required).
+
+---
 
 ## Features
-- **Apple Silicon Acceleration**: Ultra-fast inference with Apple MLX framework.
-- **Strict Local Cache (`./.cache`)**: All downloaded models, tokenizers, torch files, and uploaded/generated audio are strictly isolated inside the repository `.cache/` folder without touching `~/.cache` or `/tmp`.
+- **Apple Silicon Acceleration**: Real-time generation powered natively by Apple's MLX framework.
+- **Dual Architecture Selection**: Switch effortlessly between CosyVoice 3 and Kokoro-82M in the Web UI or via the OpenAI-compatible API.
+- **Strict Local Cache (`./.cache`)**: All downloaded model weights, tokenizers, torch files, and temporary Gradio audio files are strictly isolated inside the repository's `.cache/` folder without touching `~/.cache` or `/tmp`.
 - **Local Network Accessible**: Serves on `0.0.0.0:7860` so any device on your local network (LAN) can connect via web browser or API.
-- **Gradio Web Interface**: Interactive web UI with live playback, download, speed control, instruction styling, and performance metrics.
-- **OpenAI Compatible Endpoint**: Built-in `POST /v1/audio/speech` endpoint for standard OpenAI TTS integrations.
-- **Voice Preset Management**: Drop your favorite reference voices (`.wav`, `.mp3`, `.flac`, `.m4a`) into `./voices/` to have them appear automatically in the UI.
+- **Gradio Web Interface**: Interactive UI with dynamic controls, live playback, download, speed control, instruction styling, and performance metrics.
+- **OpenAI Compatible Endpoint**: Standard `POST /v1/audio/speech` endpoint accepting `"model": "cosy-voice"` or `"model": "kokoro"`.
+- **Preset Voice Management**:
+  - **CosyVoice 3**: Drop reference clips (`.wav`, `.mp3`, `.flac`, `.m4a`) into `./voices/` with optional transcripts.
+  - **Kokoro-82M**: Select from dozens of pre-packaged voices across accents and languages (`af_heart`, `am_adam`, `bf_emma`, `bm_george`, etc.).
 
 ---
 
@@ -16,7 +23,11 @@ A self-contained local Text-to-Speech (TTS) and voice-cloning server for [`mlx-c
 
 ### 1. Launch the Server
 ```bash
+# Start server (defaults to CosyVoice)
 uv run cosy-voice
+
+# Or launch with Kokoro as the primary model
+uv run cosy-voice --model kokoro
 ```
 
 By default, the server runs locally on `http://127.0.0.1:7860`. You can access it via browser or forward it through SSH:
@@ -28,11 +39,14 @@ By default, the server runs locally on `http://127.0.0.1:7860`. You can access i
 # Listen on all network interfaces (for local network / LAN access)
 uv run cosy-voice --listen
 
-# Or specify a custom host and port
-uv run cosy-voice --host 0.0.0.0 --port 7860
+# Start with Kokoro-82M as default
+uv run cosy-voice --model kokoro
 
-# Preload model weights at startup
-uv run cosy-voice --preload
+# Preload model weights into memory at startup
+uv run cosy-voice --model kokoro --preload
+
+# Custom host and port
+uv run cosy-voice --host 0.0.0.0 --port 7860
 
 # Generate a public Gradio share link
 uv run cosy-voice --share
@@ -40,50 +54,76 @@ uv run cosy-voice --share
 
 ---
 
-## Managing Reference Voices & Transcripts
+## Model Comparison
 
-CosyVoice 3 uses reference audio (3–30 seconds) to condition the speaker's voice timbre. Having the exact transcript of what was said in the reference audio unlocks **zero-shot semantic alignment**, producing higher clarity and closer speaker replication.
+| Feature | Fun-CosyVoice3 (0.5B) | Kokoro-82M (bf16) |
+| :--- | :--- | :--- |
+| **Model Size** | ~500M parameters (~1.2 GB) | ~82M parameters (~160 MB) |
+| **Speed** | Fast | Ultra-fast / near-instantaneous |
+| **Voice Mechanism** | **Zero-shot cloning**: Requires a reference audio clip (`.wav`/`.mp3`) | **Preset styles**: Uses built-in voice styles (`af_heart`, `am_adam`, etc.) |
+| **Reference Audio** | Required (upload or `./voices/`) | **Not required** |
+| **Controls** | Natural language style/instruct prompt, transcripts | Speed slider (0.5x – 2.0x), voice blending |
 
-### Recommended Approaches for Transcripts:
+---
 
-#### Approach 1: Central `voices/samples.json` (Recommended)
-Map each audio filename to its transcript:
-```json
-{
-  "man-1.wav": "We're doing something fun today, I think...",
-  "another_voice.wav": "Hello, welcome to this podcast..."
-}
-```
+## Managing Voices
 
-#### Approach 2: Companion `.txt` Files
-Drop a text file with the same base name next to the audio:
-```
-voices/
-├── my_voice.wav
-└── my_voice.txt   # Contains the transcript
-```
+### Kokoro-82M Voices
+Kokoro includes built-in voice style packs that are automatically downloaded into `./.cache/huggingface/hub/` on first use:
+- **American Female**: `af_heart` *(Recommended)*, `af_bella`, `af_nicole`, `af_aoede`, `af_kore`, `af_sarah`, `af_sky`
+- **American Male**: `am_adam`, `am_echo`, `am_eric`, `am_fenrir`, `am_liam`, `am_michael`, `am_onyx`, `am_puck`
+- **British Female**: `bf_alice`, `bf_emma`, `bf_isabella`, `bf_lily`
+- **British Male**: `bm_daniel`, `bm_fable`, `bm_george`, `bm_lewis`
+- **International**: Japanese (`jf_alpha`, `jm_kumo`), Mandarin (`zf_xiaobei`, `zm_yunjian`), Spanish (`ef_dora`, `em_alex`), French (`ff_siwis`), Hindi (`hf_alpha`, `hm_omega`), Italian (`if_sara`, `im_nicola`), Portuguese (`pf_dora`, `pm_alex`)
 
-### How the Server Uses Transcripts:
-1. **In the Web UI**: When you select a voice from the dropdown, its transcript is **automatically loaded into the Reference Transcript box**. You can edit it or leave it as-is.
-2. **In the API**: If you request synthesis with `"voice": "man-1.wav"` and omit `ref_text`, the server will automatically retrieve the transcript from `samples.json` or `man-1.txt`.
-3. **No Forced Defaults**: Dropdown defaults to *None*, so preset voices are only used when explicitly chosen. You can always upload custom audio clips on the fly instead.
+### CosyVoice 3 Voices & Transcripts
+CosyVoice 3 conditions voice timbre on reference audio clips placed in `./voices/` or uploaded in the UI.
 
+1. **Central `voices/samples.json` (Recommended)**:
+   ```json
+   {
+     "man-1.wav": "We're doing something fun today, I think...",
+     "another_voice.wav": "Hello, welcome to this podcast..."
+   }
+   ```
+2. **Companion `.txt` Files**: Drop a `.txt` file with the same base name next to the audio:
+   ```text
+   voices/
+   ├── my_voice.wav
+   └── my_voice.txt   # Contains the transcript
+   ```
 
 ---
 
 ## API Usage
 
 ### OpenAI-Compatible Speech API (`POST /v1/audio/speech`)
+
+#### Kokoro Synthesis
 ```bash
 curl -X POST http://localhost:7860/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
-    "input": "Hello from CosyVoice 3 running on MLX!",
-    "voice": "my_voice.wav",
+    "model": "kokoro",
+    "input": "Hello from Kokoro running locally on Apple Silicon!",
+    "voice": "af_heart",
     "speed": 1.0,
     "response_format": "wav"
   }' \
-  --output output.wav
+  --output kokoro_output.wav
+```
+
+#### CosyVoice 3 Voice-Cloning Synthesis
+```bash
+curl -X POST http://localhost:7860/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "cosy-voice",
+    "input": "Hello from CosyVoice 3 running on MLX!",
+    "voice": "qtc-1.wav",
+    "response_format": "wav"
+  }' \
+  --output cosy_output.wav
 ```
 
 ### Health Check (`GET /health`)
@@ -91,23 +131,44 @@ curl -X POST http://localhost:7860/v1/audio/speech \
 curl http://localhost:7860/health
 ```
 
+Example response:
+```json
+{
+  "status": "healthy",
+  "default_model": "cosy-voice",
+  "models": {
+    "cosy_voice": {
+      "id": "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
+      "loaded": false
+    },
+    "kokoro": {
+      "id": "mlx-community/Kokoro-82M-bf16",
+      "loaded": false
+    }
+  },
+  "preset_voices": ["qtc-1.wav"],
+  "kokoro_voices_count": 41,
+  "cache_dir": ".../.cache",
+  "gradio_cache_dir": ".../.cache/gradio",
+  "gradio_cache_size": "0 B"
+}
+```
+
 ---
 
-## Cache Structure
-All temporary data is stored in the project directory:
-```
+## Cache Structure & Isolation
+All temporary data, downloaded models, and audio files are strictly isolated within the project directory:
+```text
 .cache/
-├── huggingface/hub/    # Downloaded model weights & tokenizers
+├── huggingface/hub/    # Model weights & Kokoro voice safetensors
 ├── gradio/             # Web UI temporary audio files
 ├── torch/              # PyTorch cache
-└── uploads/            # Processed voice files
+└── uploads/            # Processed uploaded voice files
 ```
 
 ### Clearing the Gradio Cache
-You can clear temporary Gradio audio files in `.cache/gradio/` at any time:
-- **In the Web UI**: Under the *Server & Cache Information* accordion, click the **🗑️ Clear Gradio Cache** button.
+- **In the Web UI**: Under the *Server & Cache Information* accordion, click **🗑️ Clear Gradio Cache**.
 - **Via API**:
-```bash
-curl -X POST http://localhost:7860/v1/cache/gradio/clear
-```
-
+  ```bash
+  curl -X POST http://localhost:7860/v1/cache/gradio/clear
+  ```

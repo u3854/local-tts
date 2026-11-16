@@ -1,8 +1,8 @@
-"""Gradio Web Application and API server for CosyVoice3."""
+"""Gradio Web Application and API server for CosyVoice 3 and Kokoro-82M."""
 
 import io
 import logging
-from typing import Optional
+from typing import Optional, Union
 
 import gradio as gr
 import soundfile as sf
@@ -12,33 +12,52 @@ from pydantic import BaseModel
 
 from .config import (
     CACHE_DIR,
+    COSYVOICE_MODEL_ID,
     DEFAULT_HOST,
+    DEFAULT_KOKORO_VOICE,
     DEFAULT_MODEL_ID,
     DEFAULT_PORT,
     GRADIO_CACHE_DIR,
+    KOKORO_MODEL_ID,
+    KOKORO_VOICE_CHOICES,
     VOICES_DIR,
     clear_gradio_cache,
     format_bytes,
     get_dir_size,
+    is_kokoro_model,
 )
-from .engine import CosyVoiceEngine
+from .engine import CosyVoiceEngine, KokoroEngine, TTSEngineManager
 
 logger = logging.getLogger(__name__)
 
 
 class OpenAISpeechRequest(BaseModel):
-    model: Optional[str] = DEFAULT_MODEL_ID
+    model: Optional[str] = None
     input: str
     voice: Optional[str] = None
     speed: Optional[float] = 1.0
     response_format: Optional[str] = "wav"
 
 
-def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
+def create_app(
+    engine: Optional[Union[TTSEngineManager, CosyVoiceEngine]] = None,
+    default_model: str = "cosy-voice",
+) -> gr.Blocks:
     """Create the Gradio interface and configure API routes."""
 
+    if isinstance(engine, TTSEngineManager):
+        manager = engine
+    elif isinstance(engine, CosyVoiceEngine):
+        manager = TTSEngineManager(default_model="cosy-voice")
+        manager.cosy_engine = engine
+    else:
+        manager = TTSEngineManager(default_model=default_model)
+
+    cosy_engine = manager.cosy_engine
+    kokoro_engine = manager.kokoro_engine
+
     def get_voice_choices():
-        preset_voices = engine.list_preset_voices()
+        preset_voices = cosy_engine.list_preset_voices()
         choices = [("None (use uploaded audio below)", None)]
         choices.extend([(v, v) for v in preset_voices])
         return choices
@@ -51,8 +70,7 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
         """Automatically load the transcript when a preset voice is selected."""
         if not selected_voice:
             return ""
-        return engine.get_transcript_for_voice(selected_voice) or ""
-
+        return cosy_engine.get_transcript_for_voice(selected_voice) or ""
 
     def get_cache_status_text(note: Optional[str] = None) -> str:
         cache_size = format_bytes(get_dir_size(GRADIO_CACHE_DIR))
@@ -81,85 +99,125 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
         return get_cache_status_text()
 
     def generate_speech(
+        model_choice: str,
         text: str,
+        # CosyVoice inputs
         preset_voice: Optional[str],
         uploaded_audio: Optional[str],
         ref_text: Optional[str],
         instruct_text: Optional[str],
         auto_transcribe: bool,
+        # Kokoro inputs
+        kokoro_voice: str,
+        kokoro_speed: float,
     ):
         if not text or not text.strip():
             raise gr.Error("Please enter some text to synthesize.")
 
-        ref_path = engine.resolve_reference_audio_path(
-            preset_voice=preset_voice,
-            uploaded_audio_path=uploaded_audio,
-        )
+        if "Kokoro" in model_choice:
+            try:
+                audio_tuple, metrics = kokoro_engine.synthesize(
+                    text=text,
+                    voice=kokoro_voice,
+                    speed=kokoro_speed,
+                )
 
-        if not ref_path:
-            raise gr.Error(
-                "Reference audio is required for CosyVoice 3. "
-                "Please either upload an audio file or add reference clips to the 'voices/' directory."
+                metrics_md = (
+                    f"**Model:** Kokoro-82M | "
+                    f"**Voice:** `{kokoro_voice}` | "
+                    f"**Audio Duration:** {metrics['duration']} | "
+                    f"**Generation Time:** {metrics['processing_time']} | "
+                    f"**Real-time Factor:** {metrics['real_time_factor']}"
+                )
+
+                return audio_tuple, metrics_md
+
+            except Exception as e:
+                logger.exception("Kokoro synthesis error")
+                raise gr.Error(f"Kokoro generation failed: {str(e)}")
+
+        else:
+            # CosyVoice flow
+            ref_path = cosy_engine.resolve_reference_audio_path(
+                preset_voice=preset_voice,
+                uploaded_audio_path=uploaded_audio,
             )
 
-        try:
-            audio_tuple, metrics = engine.synthesize(
-                text=text,
-                ref_audio_path=str(ref_path),
-                ref_text=ref_text,
-                instruct_text=instruct_text,
-                auto_transcribe=auto_transcribe,
-            )
+            if not ref_path:
+                raise gr.Error(
+                    "Reference audio is required for CosyVoice 3. "
+                    "Please either upload an audio file or select a preset voice from the 'voices/' directory."
+                )
 
-            metrics_md = (
-                f"**Audio Duration:** {metrics['duration']} | "
-                f"**Generation Time:** {metrics['processing_time']} | "
-                f"**Real-time Factor:** {metrics['real_time_factor']}"
-            )
+            try:
+                audio_tuple, metrics = cosy_engine.synthesize(
+                    text=text,
+                    ref_audio_path=str(ref_path),
+                    ref_text=ref_text,
+                    instruct_text=instruct_text,
+                    auto_transcribe=auto_transcribe,
+                )
 
-            return audio_tuple, metrics_md
+                metrics_md = (
+                    f"**Model:** Fun-CosyVoice3 | "
+                    f"**Audio Duration:** {metrics['duration']} | "
+                    f"**Generation Time:** {metrics['processing_time']} | "
+                    f"**Real-time Factor:** {metrics['real_time_factor']}"
+                )
 
-        except Exception as e:
-            logger.exception("Synthesis error")
-            raise gr.Error(f"Generation failed: {str(e)}")
+                return audio_tuple, metrics_md
 
+            except Exception as e:
+                logger.exception("CosyVoice synthesis error")
+                raise gr.Error(f"CosyVoice generation failed: {str(e)}")
 
     custom_css = """
     .gradio-container { max-width: 1100px !important; margin: 0 auto !important; }
     .header-box { padding: 1.5rem; border-radius: 0.75rem; background: linear-gradient(135deg, rgba(59,130,246,0.1), rgba(147,51,234,0.1)); margin-bottom: 1.5rem; }
     """
 
-    with gr.Blocks(title="CosyVoice 3 - MLX Local Server", css=custom_css) as demo:
+    initial_model_choice = "Kokoro (82M)" if is_kokoro_model(manager.default_model) else "CosyVoice 3 (0.5B)"
+
+    with gr.Blocks(title="MLX TTS Local Server - CosyVoice & Kokoro", css=custom_css) as demo:
         with gr.Column(elem_classes=["header-box"]):
             gr.Markdown(
                 """
-                # 🎙️ Fun-CosyVoice3 (0.5B) - Local Server
-                **Apple Silicon MLX Acceleration** • Zero-shot Voice Cloning • Cross-lingual & Instruct TTS
+                # 🎙️ MLX Local TTS Server
+                **Apple Silicon MLX Acceleration** • Dual Model Support: **Fun-CosyVoice3 (0.5B)** & **Kokoro-82M (bf16)**
                 *All model weights, uploads, and temporary files are cached strictly in `./.cache`.*
                 """
             )
 
         with gr.Row():
             with gr.Column(scale=3):
+                model_selector = gr.Radio(
+                    choices=["CosyVoice 3 (0.5B)", "Kokoro (82M)"],
+                    value=initial_model_choice,
+                    label="🧠 Select TTS Architecture",
+                    interactive=True,
+                )
+
                 text_input = gr.Textbox(
                     label="Input Text",
                     placeholder="Enter the text you want the model to speak...",
                     lines=4,
-                    value="Hello! This is CosyVoice 3 running locally on Apple Silicon with MLX.",
+                    value="Hello! This is text-to-speech running locally on Apple Silicon with MLX.",
                 )
 
                 gr.Examples(
                     examples=[
-                        ["Hello! This is CosyVoice 3 running locally on Apple Silicon with MLX."],
+                        ["Hello! This is text-to-speech running locally on Apple Silicon with MLX."],
                         ["The quick brown fox jumps over the lazy dog."],
-                        ["CosyVoice 3 supports natural multilingual speech synthesis with high clarity."],
+                        ["Kokoro 82M is ultra lightweight, fast, and generates natural-sounding speech."],
+                        ["CosyVoice 3 supports zero-shot voice cloning with natural multilingual clarity."],
                     ],
                     inputs=text_input,
                     label="Sample Prompts",
                 )
 
-                with gr.Group():
-                    gr.Markdown("### 🎤 Reference Voice (Speaker Timbre)")
+                # Controls specific to CosyVoice
+                with gr.Group(visible=(initial_model_choice == "CosyVoice 3 (0.5B)")) as cosy_controls_group:
+                    gr.Markdown("### 🎤 Reference Voice (Speaker Timbre for CosyVoice 3)")
 
                     initial_choices = get_voice_choices()
                     preset_voice_dropdown = gr.Dropdown(
@@ -178,20 +236,42 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
                         sources=["upload", "microphone"],
                     )
 
-                with gr.Accordion("⚙️ Style & Advanced Controls", open=False):
-                    instruct_input = gr.Textbox(
-                        label="Style / Tone / Speed Instruction (Native Instruct Mode)",
-                        placeholder="e.g. Speak slowly and calmly in a relaxed tone, or Speak with high energy",
-                        lines=1,
+                    with gr.Accordion("⚙️ Style & Advanced Controls", open=False):
+                        instruct_input = gr.Textbox(
+                            label="Style / Tone / Speed Instruction (Native Instruct Mode)",
+                            placeholder="e.g. Speak slowly and calmly in a relaxed tone, or Speak with high energy",
+                            lines=1,
+                        )
+                        ref_text_input = gr.Textbox(
+                            label="Reference Audio Transcript (Optional - for Zero-Shot mode)",
+                            placeholder="Exact words spoken in the reference audio clip (optional)",
+                            lines=1,
+                        )
+                        auto_whisper_chk = gr.Checkbox(
+                            label="Auto-transcribe reference audio with local Whisper (if no transcript provided)",
+                            value=False,
+                        )
+
+                # Controls specific to Kokoro
+                with gr.Group(visible=(initial_model_choice == "Kokoro (82M)")) as kokoro_controls_group:
+                    gr.Markdown("### ⚡ Kokoro Preset Voice & Speed")
+                    kokoro_voice_dropdown = gr.Dropdown(
+                        choices=KOKORO_VOICE_CHOICES,
+                        value=DEFAULT_KOKORO_VOICE,
+                        label="Built-in Voice Style (Embeddings)",
+                        interactive=True,
                     )
-                    ref_text_input = gr.Textbox(
-                        label="Reference Audio Transcript (Optional - for Zero-Shot mode)",
-                        placeholder="Exact words spoken in the reference audio clip (optional)",
-                        lines=1,
+                    kokoro_speed_slider = gr.Slider(
+                        minimum=0.5,
+                        maximum=2.0,
+                        value=1.0,
+                        step=0.05,
+                        label="Speech Speed",
+                        interactive=True,
                     )
-                    auto_whisper_chk = gr.Checkbox(
-                        label="Auto-transcribe reference audio with local Whisper (if no transcript provided)",
-                        value=False,
+                    gr.Markdown(
+                        "💡 *Kokoro uses pre-packaged style embeddings (~160MB download on first run) "
+                        "and does not require reference audio upload.*"
                     )
 
                 generate_btn = gr.Button("⚡ Generate Speech", variant="primary", size="lg")
@@ -210,9 +290,12 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
                 )
 
                 with gr.Accordion("ℹ️ Server & Cache Information", open=True):
-                    gr.Markdown(
+                    server_info_md = gr.Markdown(
                         f"""
-                        - **Model ID:** `{engine.model_id}`
+                        - **Supported Models:**
+                          - `CosyVoice 3`: `{cosy_engine.model_id}`
+                          - `Kokoro-82M`: `{kokoro_engine.model_id}`
+                        - **Default Model:** `{manager.default_model}`
                         - **Local Cache:** `{CACHE_DIR}`
                         - **Voices Directory:** `{VOICES_DIR}`
                         - **Sample Rate:** `24 kHz`
@@ -226,7 +309,20 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
                         clear_cache_btn = gr.Button("🗑️ Clear Gradio Cache", size="sm", variant="secondary")
                         refresh_cache_btn = gr.Button("🔄 Refresh Size", size="sm", variant="secondary")
 
-        # Event Handlers
+        # Dynamic toggle between CosyVoice and Kokoro controls
+        def on_model_toggle(selected_model: str):
+            is_cosy = "CosyVoice" in selected_model
+            return (
+                gr.update(visible=is_cosy),
+                gr.update(visible=not is_cosy),
+            )
+
+        model_selector.change(
+            fn=on_model_toggle,
+            inputs=model_selector,
+            outputs=[cosy_controls_group, kokoro_controls_group],
+        )
+
         refresh_btn.click(fn=refresh_voices, outputs=preset_voice_dropdown)
         preset_voice_dropdown.change(
             fn=on_voice_selected,
@@ -246,12 +342,15 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
         generate_btn.click(
             fn=generate_speech,
             inputs=[
+                model_selector,
                 text_input,
                 preset_voice_dropdown,
                 audio_upload,
                 ref_text_input,
                 instruct_input,
                 auto_whisper_chk,
+                kokoro_voice_dropdown,
+                kokoro_speed_slider,
             ],
             outputs=[audio_output, metrics_output],
         )
@@ -263,9 +362,19 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
     async def health_check():
         return {
             "status": "healthy",
-            "model_id": engine.model_id,
-            "model_loaded": engine.is_loaded,
-            "preset_voices": engine.list_preset_voices(),
+            "default_model": manager.default_model,
+            "models": {
+                "cosy_voice": {
+                    "id": cosy_engine.model_id,
+                    "loaded": cosy_engine.is_loaded,
+                },
+                "kokoro": {
+                    "id": kokoro_engine.model_id,
+                    "loaded": kokoro_engine.is_loaded,
+                },
+            },
+            "preset_voices": cosy_engine.list_preset_voices(),
+            "kokoro_voices_count": len(KOKORO_VOICE_CHOICES),
             "cache_dir": str(CACHE_DIR),
             "gradio_cache_dir": str(GRADIO_CACHE_DIR),
             "gradio_cache_size": format_bytes(get_dir_size(GRADIO_CACHE_DIR)),
@@ -284,25 +393,37 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
 
     @fastapi_app.post("/v1/audio/speech")
     async def openai_speech(req: OpenAISpeechRequest):
-        ref_path = engine.resolve_reference_audio_path(preset_voice=req.voice)
-        if not ref_path:
-            preset_voices = engine.list_preset_voices()
-            if preset_voices:
-                ref_path = VOICES_DIR / preset_voices[0]
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "No reference voice available. Please place a reference audio file (.wav/.mp3) "
-                        "in the 'voices/' directory or specify a valid voice."
-                    ),
-                )
+        target_model = req.model or manager.default_model
+        is_kokoro = is_kokoro_model(target_model)
 
         try:
-            (sample_rate, audio_np), _ = engine.synthesize(
-                text=req.input,
-                ref_audio_path=str(ref_path),
-            )
+            if is_kokoro:
+                voice = req.voice or DEFAULT_KOKORO_VOICE
+                speed = req.speed if req.speed is not None else 1.0
+                (sample_rate, audio_np), _ = kokoro_engine.synthesize(
+                    text=req.input,
+                    voice=voice,
+                    speed=speed,
+                )
+            else:
+                ref_path = cosy_engine.resolve_reference_audio_path(preset_voice=req.voice)
+                if not ref_path:
+                    preset_voices = cosy_engine.list_preset_voices()
+                    if preset_voices:
+                        ref_path = VOICES_DIR / preset_voices[0]
+                    else:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                "No reference voice available for CosyVoice. Please place a reference audio file (.wav/.mp3) "
+                                "in the 'voices/' directory or specify a valid voice."
+                            ),
+                        )
+
+                (sample_rate, audio_np), _ = cosy_engine.synthesize(
+                    text=req.input,
+                    ref_audio_path=str(ref_path),
+                )
 
             buffer = io.BytesIO()
             output_format = req.response_format.lower() if req.response_format else "wav"
@@ -317,6 +438,8 @@ def create_app(engine: CosyVoiceEngine) -> gr.Blocks:
                 media_type=f"audio/{output_format}",
                 headers={"Content-Disposition": f"attachment; filename=speech.{output_format}"},
             )
+        except HTTPException:
+            raise
         except Exception as e:
             logger.exception("OpenAI API synthesis error")
             raise HTTPException(status_code=500, detail=str(e))

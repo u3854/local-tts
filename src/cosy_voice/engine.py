@@ -11,9 +11,13 @@ import numpy as np
 
 # Ensure config is imported first to set cache directory environment variables
 from .config import (
+    COSYVOICE_MODEL_ID,
+    DEFAULT_KOKORO_VOICE,
     DEFAULT_MODEL_ID,
+    KOKORO_MODEL_ID,
     SAMPLE_RATE,
     VOICES_DIR,
+    is_kokoro_model,
 )
 
 logger = logging.getLogger(__name__)
@@ -224,3 +228,140 @@ class CosyVoiceEngine:
         mx.clear_cache()
 
         return (SAMPLE_RATE, combined_audio), metrics
+
+
+def resolve_kokoro_lang_code(voice: str, explicit_lang: Optional[str] = None) -> str:
+    """Resolve the appropriate language code for Kokoro from voice prefix if not specified."""
+    if explicit_lang and explicit_lang.strip():
+        return explicit_lang.strip()
+    if not voice:
+        return "a"
+    first_voice = voice.split(",")[0].strip()
+    prefix = first_voice.split("_")[0].lower()
+    mapping = {
+        "af": "a", "am": "a",  # American English
+        "bf": "b", "bm": "b",  # British English
+        "jf": "j", "jm": "j",  # Japanese
+        "zf": "z", "zm": "z",  # Mandarin Chinese
+        "ef": "e", "em": "e",  # Spanish
+        "ff": "f", "fm": "f",  # French
+        "hf": "h", "hm": "h",  # Hindi
+        "if": "i", "im": "i",  # Italian
+        "pf": "p", "pm": "p",  # Portuguese
+    }
+    return mapping.get(prefix, "a")
+
+
+class KokoroEngine:
+    """Wrapper around MLX Kokoro TTS model."""
+
+    def __init__(self, model_id: str = KOKORO_MODEL_ID):
+        self.model_id = model_id
+        self._model = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def load_model(self):
+        """Load and cache the model."""
+        if self._model is None:
+            with self._lock:
+                if self._model is None:
+                    logger.info(f"Loading Kokoro model: {self.model_id}")
+                    from mlx_audio.tts.utils import load_model as mlx_load_model
+
+                    self._model = mlx_load_model(self.model_id)
+                    if hasattr(self._model, "repo_id") and not self._model.repo_id:
+                        self._model.repo_id = self.model_id
+                    logger.info("Kokoro model loaded successfully.")
+        return self._model
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str = DEFAULT_KOKORO_VOICE,
+        speed: float = 1.0,
+        lang_code: Optional[str] = None,
+    ) -> Tuple[Tuple[int, np.ndarray], Dict[str, Any]]:
+        """
+        Synthesize speech using Kokoro-82M.
+
+        Returns:
+            ((sample_rate, audio_numpy_array), metrics_dict)
+        """
+        if not text or not text.strip():
+            raise ValueError("Input text cannot be empty.")
+
+        model = self.load_model()
+        resolved_voice = voice.strip() if voice and voice.strip() else DEFAULT_KOKORO_VOICE
+        resolved_lang = resolve_kokoro_lang_code(resolved_voice, lang_code)
+
+        audio_segments = []
+        last_result = None
+
+        with self._lock:
+            for result in model.generate(
+                text=text.strip(),
+                voice=resolved_voice,
+                speed=float(speed),
+                lang_code=resolved_lang,
+            ):
+                audio_np = np.array(result.audio, dtype=np.float32)
+                audio_segments.append(audio_np)
+                last_result = result
+
+        if not audio_segments:
+            raise RuntimeError("Kokoro model did not generate any audio samples.")
+
+        combined_audio = (
+            np.concatenate(audio_segments)
+            if len(audio_segments) > 1
+            else audio_segments[0]
+        )
+
+        metrics = {
+            "duration": getattr(last_result, "audio_duration", "00:00.000"),
+            "processing_time": (
+                f"{last_result.processing_time_seconds:.2f}s"
+                if last_result
+                else "N/A"
+            ),
+            "real_time_factor": (
+                f"{last_result.real_time_factor:.2f}x"
+                if last_result
+                else "N/A"
+            ),
+            "sample_rate": SAMPLE_RATE,
+            "samples": len(combined_audio),
+        }
+
+        # Explicitly release intermediate generation references and purge MLX Metal cache
+        del audio_segments, last_result
+        gc.collect()
+        mx.clear_cache()
+
+        return (SAMPLE_RATE, combined_audio), metrics
+
+
+class TTSEngineManager:
+    """Manages multiple TTS engines (CosyVoice3 and Kokoro) with lazy-loading."""
+
+    def __init__(
+        self,
+        default_model: str = "cosy-voice",
+        cosy_model_id: str = COSYVOICE_MODEL_ID,
+        kokoro_model_id: str = KOKORO_MODEL_ID,
+    ):
+        self.default_model = default_model
+        self.cosy_engine = CosyVoiceEngine(model_id=cosy_model_id)
+        self.kokoro_engine = KokoroEngine(model_id=kokoro_model_id)
+
+    def get_engine(self, model_name: Optional[str] = None):
+        """Retrieve the appropriate engine based on model name or alias."""
+        target = model_name or self.default_model
+        if is_kokoro_model(target):
+            return self.kokoro_engine
+        return self.cosy_engine
+
