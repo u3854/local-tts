@@ -254,24 +254,28 @@ def create_app(
 
                 # Controls specific to Kokoro
                 with gr.Group(visible=(initial_model_choice == "Kokoro (82M)")) as kokoro_controls_group:
-                    gr.Markdown("### ⚡ Kokoro Preset Voice & Speed")
+                    gr.Markdown("### ⚡ Kokoro Voice Style & Speed")
                     kokoro_voice_dropdown = gr.Dropdown(
                         choices=KOKORO_VOICE_CHOICES,
                         value=DEFAULT_KOKORO_VOICE,
-                        label="Built-in Voice Style (Embeddings)",
+                        label="Voice Style / Blend Preset (or type custom blend, e.g. af_bella,af_sky)",
                         interactive=True,
+                        allow_custom_value=True,
                     )
                     kokoro_speed_slider = gr.Slider(
                         minimum=0.5,
                         maximum=2.0,
-                        value=1.0,
+                        value=1.1,
                         step=0.05,
-                        label="Speech Speed",
+                        label="Speech Speed (1.1x is recommended for casual/conversational flow)",
                         interactive=True,
                     )
                     gr.Markdown(
-                        "💡 *Kokoro uses pre-packaged style embeddings (~160MB download on first run) "
-                        "and does not require reference audio upload.*"
+                        "💡 **Pro-tips for casual speech:**\n"
+                        "- **Voices:** Choose `af_bella` or `af_sarah` (female) or `am_michael` (male) instead of `af_heart` (which defaults to narration).\n"
+                        "- **Voice Blending:** Select blends like `✨ Casual Female Blend` or type combinations like `af_bella,af_sky` directly.\n"
+                        "- **Punctuation:** Use ellipses `...`, dashes `—`, and conversational contractions (*don't*, *it's*, *I'm*) rather than formal sentences.\n"
+                        "- **Speed:** Set to **1.1x - 1.15x** to break the slower, formal reading cadence."
                     )
 
                 generate_btn = gr.Button("⚡ Generate Speech", variant="primary", size="lg")

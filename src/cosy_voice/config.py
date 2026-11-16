@@ -30,6 +30,28 @@ os.environ["HF_HUB_CACHE"] = str(HF_CACHE_DIR / "hub")
 os.environ["TORCH_HOME"] = str(TORCH_CACHE_DIR)
 os.environ["GRADIO_TEMP_DIR"] = str(GRADIO_CACHE_DIR)
 
+
+def ensure_unidic_mecab():
+    """Ensure MeCab dictionary is properly linked for Japanese G2P if unidic-lite is installed."""
+    import importlib.util
+
+    try:
+        unidic_spec = importlib.util.find_spec("unidic")
+        lite_spec = importlib.util.find_spec("unidic_lite")
+        if unidic_spec and unidic_spec.origin and lite_spec and lite_spec.origin:
+            unidic_dir = Path(unidic_spec.origin).parent / "dicdir"
+            lite_dir = Path(lite_spec.origin).parent / "dicdir"
+            if not unidic_dir.exists() and lite_dir.exists():
+                try:
+                    unidic_dir.symlink_to(lite_dir)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+ensure_unidic_mecab()
+
 # Default server and model configurations
 COSYVOICE_MODEL_ID = "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16"
 KOKORO_MODEL_ID = "mlx-community/Kokoro-82M-bf16"
@@ -50,33 +72,44 @@ SUPPORTED_MODELS = {
 }
 
 KOKORO_VOICE_CHOICES = [
+    # Curated Casual & Conversational Blends (American)
+    ("✨ Casual Female Blend (Bella + Sky)", "af_bella,af_sky"),
+    ("✨ Casual Everyday Blend (Sarah + Bella)", "af_sarah,af_bella"),
+    ("✨ Soft & Intimate Blend (Nicole + Bella)", "af_nicole,af_bella"),
+    ("✨ Casual Male Blend (Michael + Eric)", "am_michael,am_eric"),
+    ("✨ Expressive Male Blend (Michael + Puck)", "am_michael,am_puck"),
+    # Curated British Female Blends
+    ("🇬🇧 Casual British Blend (Alice + Lily)", "bf_alice,bf_lily"),
+    ("🇬🇧 Elegant & Relaxed Blend (Emma + Alice)", "bf_emma,bf_alice"),
+    ("🇬🇧 Warm & Gentle Blend (Isabella + Alice)", "bf_isabella,bf_alice"),
+    ("🇬🇧 Soft RP Blend (Alice 2:1 Emma)", "bf_alice,bf_alice,bf_emma"),
     # American English - Female
-    ("af_heart (American Female - Recommended)", "af_heart"),
-    ("af_bella (American Female)", "af_bella"),
-    ("af_nicole (American Female)", "af_nicole"),
+    ("af_bella (American Female - Casual & Warm)", "af_bella"),
+    ("af_sarah (American Female - Conversational)", "af_sarah"),
+    ("af_sky (American Female - Upbeat & Informal)", "af_sky"),
+    ("af_nicole (American Female - Soft & Relaxed)", "af_nicole"),
+    ("af_heart (American Female - Formal / Audiobook Narration)", "af_heart"),
     ("af_aoede (American Female)", "af_aoede"),
     ("af_kore (American Female)", "af_kore"),
-    ("af_sarah (American Female)", "af_sarah"),
-    ("af_sky (American Female)", "af_sky"),
     # American English - Male
-    ("am_adam (American Male)", "am_adam"),
-    ("am_echo (American Male)", "am_echo"),
-    ("am_eric (American Male)", "am_eric"),
+    ("am_michael (American Male - Conversational & Friendly)", "am_michael"),
+    ("am_eric (American Male - Casual & Warm)", "am_eric"),
+    ("am_puck (American Male - Expressive & Playful)", "am_puck"),
+    ("am_echo (American Male - Natural & Dynamic)", "am_echo"),
+    ("am_adam (American Male - Clear & Formal)", "am_adam"),
     ("am_fenrir (American Male)", "am_fenrir"),
     ("am_liam (American Male)", "am_liam"),
-    ("am_michael (American Male)", "am_michael"),
     ("am_onyx (American Male)", "am_onyx"),
-    ("am_puck (American Male)", "am_puck"),
     # British English - Female
-    ("bf_alice (British Female)", "bf_alice"),
-    ("bf_emma (British Female)", "bf_emma"),
-    ("bf_isabella (British Female)", "bf_isabella"),
+    ("bf_alice (British Female - Conversational)", "bf_alice"),
     ("bf_lily (British Female)", "bf_lily"),
+    ("bf_emma (British Female - Formal Narration)", "bf_emma"),
+    ("bf_isabella (British Female)", "bf_isabella"),
     # British English - Male
+    ("bm_george (British Male - Warm & Conversational)", "bm_george"),
+    ("bm_lewis (British Male)", "bm_lewis"),
     ("bm_daniel (British Male)", "bm_daniel"),
     ("bm_fable (British Male)", "bm_fable"),
-    ("bm_george (British Male)", "bm_george"),
-    ("bm_lewis (British Male)", "bm_lewis"),
     # Japanese
     ("jf_alpha (Japanese Female)", "jf_alpha"),
     ("jf_gongitsune (Japanese Female)", "jf_gongitsune"),

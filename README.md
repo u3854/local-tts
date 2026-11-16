@@ -68,13 +68,32 @@ uv run cosy-voice --share
 
 ## Managing Voices
 
-### Kokoro-82M Voices
+### Kokoro-82M Voices & Conversational Tuning
 Kokoro includes built-in voice style packs that are automatically downloaded into `./.cache/huggingface/hub/` on first use:
-- **American Female**: `af_heart` *(Recommended)*, `af_bella`, `af_nicole`, `af_aoede`, `af_kore`, `af_sarah`, `af_sky`
-- **American Male**: `am_adam`, `am_echo`, `am_eric`, `am_fenrir`, `am_liam`, `am_michael`, `am_onyx`, `am_puck`
-- **British Female**: `bf_alice`, `bf_emma`, `bf_isabella`, `bf_lily`
-- **British Male**: `bm_daniel`, `bm_fable`, `bm_george`, `bm_lewis`
-- **International**: Japanese (`jf_alpha`, `jm_kumo`), Mandarin (`zf_xiaobei`, `zm_yunjian`), Spanish (`ef_dora`, `em_alex`), French (`ff_siwis`), Hindi (`hf_alpha`, `hm_omega`), Italian (`if_sara`, `im_nicola`), Portuguese (`pf_dora`, `pm_alex`)
+- **Casual / Conversational Voices (Recommended to avoid "narration" vibe)**:
+  - Female: **`af_bella`** (warm & natural), **`af_sarah`** (friendly everyday), **`af_sky`** (upbeat & informal), **`af_nicole`** (soft/relaxed)
+  - Male: **`am_michael`** (casual everyday conversational), **`am_eric`** (warm & friendly), **`am_puck`** (expressive/playful)
+- **Audiobook / Narration Voices**:
+  - `af_heart` (default formal narrator), `am_adam`, `bf_emma`
+- **Voice Blending**:
+  - Kokoro natively supports mixing voice vectors with commas (e.g., `"voice": "af_bella,af_sky"` or `"bf_alice,bf_lily"`).
+  - Mixing voices breaks the repetitive, stiff narrator cadence and introduces natural conversational micro-inflections.
+  - **Curated Presets**:
+    - *American*: Casual Female (`af_bella,af_sky`), Everyday (`af_sarah,af_bella`), Soft (`af_nicole,af_bella`), Casual Male (`am_michael,am_eric`), Expressive Male (`am_michael,am_puck`).
+    - *British Female*: Casual British (`bf_alice,bf_lily`), Elegant & Relaxed (`bf_emma,bf_alice`), Warm & Gentle (`bf_isabella,bf_alice`), Soft RP (`bf_alice,bf_alice,bf_emma`).
+- **Other Voices**:
+  - British: `bf_alice`, `bf_lily`, `bm_george`, `bm_lewis`, `bm_daniel`
+  - International: Japanese (`jf_alpha`, `jm_kumo`), Mandarin (`zf_xiaobei`, `zm_yunjian`), Hindi (`hf_alpha`, `hm_omega`), Spanish, French, Italian, Portuguese.
+
+#### 💡 How to Make Kokoro Sound Casual & Conversational:
+1. **Increase Speed to 1.1x – 1.15x**: Narrator cadence is ~1.0x with elongated pauses; conversational English is naturally faster.
+2. **Use Conversational Punctuation**:
+   - Use ellipses (`...`) for casual pauses and hesitations instead of formal periods.
+   - Use em-dashes (`—`) or hyphens for conversational interruptions and asides.
+   - Use question marks (`?`) for natural rising intonation.
+3. **Use Contractions & Informal Phrasing**:
+   - Use *"it's"*, *"don't"*, *"I'm"*, *"we'll"* instead of formal uncontracted forms.
+   - Add conversational markers (*"Hey,"*, *"So... honestly,"*, *"Well,"*).
 
 ### CosyVoice 3 Voices & Transcripts
 CosyVoice 3 conditions voice timbre on reference audio clips placed in `./voices/` or uploaded in the UI.
