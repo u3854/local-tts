@@ -85,16 +85,15 @@ def main():
         logger.info(f"Model {args.model} preloaded successfully.")
 
     from .app import create_app
+    from gradio.routes import App
+    import uvicorn
 
     demo = create_app(manager, default_model=args.model)
+    app = App.create_app(demo)
+    app.include_router(demo.app.router)
 
     logger.info(f"Starting server on http://{host}:{args.port}")
-    demo.launch(
-        server_name=host,
-        server_port=args.port,
-        share=args.share,
-        show_error=True,
-    )
+    uvicorn.run(app, host=host, port=args.port)
 
 
 if __name__ == "__main__":
