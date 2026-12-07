@@ -1,4 +1,4 @@
-"""Command line interface for launching the MLX TTS server (CosyVoice & Kokoro)."""
+"""Command line interface for launching the MLX TTS server (Qwen3-TTS & Kokoro)."""
 
 import argparse
 import logging
@@ -21,7 +21,7 @@ logger = logging.getLogger("cosy_voice")
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Launch MLX Local TTS Server (CosyVoice 3 & Kokoro-82M)",
+        description="Launch MLX Local TTS Server (Qwen3-TTS & Kokoro-82M)",
     )
     parser.add_argument(
         "--host",
@@ -38,8 +38,8 @@ def parse_args():
     parser.add_argument(
         "--model",
         type=str,
-        default="cosy-voice",
-        help="Initial model: 'cosy-voice', 'kokoro', or a Hugging Face repo ID (default: cosy-voice)",
+        default="qwen3-tts",
+        help="Initial model: 'qwen3-tts', 'kokoro', or a Hugging Face repo ID (default: qwen3-tts)",
     )
     parser.add_argument(
         "--listen",
@@ -75,7 +75,7 @@ def main():
     else:
         manager = TTSEngineManager(
             default_model=args.model,
-            cosy_model_id=resolved_model_id,
+            qwen3_model_id=resolved_model_id,
         )
 
     if args.preload:
@@ -84,13 +84,51 @@ def main():
         active_engine.load_model()
         logger.info(f"Model {args.model} preloaded successfully.")
 
+    from contextlib import asynccontextmanager
+
     from .app import create_app
-    from gradio.routes import App
     import uvicorn
 
     demo = create_app(manager, default_model=args.model)
-    app = App.create_app(demo)
-    app.include_router(demo.app.router)
+
+    if args.share:
+        logger.info(f"Starting server on http://{host}:{args.port} with Gradio share enabled")
+        demo.launch(
+            server_name=host,
+            server_port=args.port,
+            share=True,
+            show_error=True,
+        )
+        return
+
+    demo.dev_mode = False
+    demo.show_error = True
+    demo.server_name = host
+    demo.server_port = args.port
+    demo.validate_queue_settings()
+
+    app = demo.app
+    demo.server_app = app
+    demo._queue.set_server_app(app)
+
+    old_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(fastapi_app):
+        async with old_lifespan(fastapi_app) as state:
+            if not fastapi_app.startup_events_triggered:
+                demo.run_startup_events()
+                await demo.run_extra_startup_events()
+                fastapi_app.startup_events_triggered = True
+            try:
+                yield state
+            finally:
+                demo._queue.close()
+                demo.is_running = False
+                fastapi_app.stop_event.set()
+                fastapi_app.startup_events_triggered = False
+
+    app.router.lifespan_context = lifespan
 
     logger.info(f"Starting server on http://{host}:{args.port}")
     uvicorn.run(app, host=host, port=args.port)

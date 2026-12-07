@@ -1,4 +1,4 @@
-"""Gradio Web Application and API server for CosyVoice 3 and Kokoro-82M."""
+"""Gradio Web Application and API server for Qwen3-TTS and Kokoro-82M."""
 
 import io
 import logging
@@ -7,26 +7,27 @@ from typing import Optional, Union
 import gradio as gr
 import soundfile as sf
 from fastapi import HTTPException
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from .config import (
     CACHE_DIR,
-    COSYVOICE_MODEL_ID,
-    DEFAULT_HOST,
     DEFAULT_KOKORO_VOICE,
-    DEFAULT_MODEL_ID,
-    DEFAULT_PORT,
+    DEFAULT_QWEN3_SPEAKER,
     GRADIO_CACHE_DIR,
-    KOKORO_MODEL_ID,
     KOKORO_VOICE_CHOICES,
+    QWEN3_TTS_LANGUAGES,
+    QWEN3_TTS_MODEL_CHOICES,
+    QWEN3_TTS_SPEAKERS,
     VOICES_DIR,
     clear_gradio_cache,
     format_bytes,
     get_dir_size,
     is_kokoro_model,
+    is_qwen3_model,
+    resolve_model_alias,
 )
-from .engine import CosyVoiceEngine, KokoroEngine, TTSEngineManager
+from .engine import Qwen3TTSEngine, TTSEngineManager, adjust_output_speed, infer_qwen3_variant
 
 logger = logging.getLogger(__name__)
 
@@ -40,24 +41,24 @@ class OpenAISpeechRequest(BaseModel):
 
 
 def create_app(
-    engine: Optional[Union[TTSEngineManager, CosyVoiceEngine]] = None,
-    default_model: str = "cosy-voice",
+    engine: Optional[Union[TTSEngineManager, Qwen3TTSEngine]] = None,
+    default_model: str = "qwen3-tts",
 ) -> gr.Blocks:
     """Create the Gradio interface and configure API routes."""
 
     if isinstance(engine, TTSEngineManager):
         manager = engine
-    elif isinstance(engine, CosyVoiceEngine):
-        manager = TTSEngineManager(default_model="cosy-voice")
-        manager.cosy_engine = engine
+    elif isinstance(engine, Qwen3TTSEngine):
+        manager = TTSEngineManager(default_model="qwen3-tts")
+        manager.qwen3_engine = engine
     else:
         manager = TTSEngineManager(default_model=default_model)
 
-    cosy_engine = manager.cosy_engine
+    qwen3_engine = manager.qwen3_engine
     kokoro_engine = manager.kokoro_engine
 
     def get_voice_choices():
-        preset_voices = cosy_engine.list_preset_voices()
+        preset_voices = qwen3_engine.list_preset_voices()
         choices = [("None (use uploaded audio below)", None)]
         choices.extend([(v, v) for v in preset_voices])
         return choices
@@ -70,7 +71,32 @@ def create_app(
         """Automatically load the transcript when a preset voice is selected."""
         if not selected_voice:
             return ""
-        return cosy_engine.get_transcript_for_voice(selected_voice) or ""
+        return qwen3_engine.get_transcript_for_voice(selected_voice) or ""
+
+    def on_save_reference_voice(
+        preset_voice: Optional[str],
+        uploaded_audio: Optional[str],
+        save_voice_name: Optional[str],
+        ref_text: Optional[str],
+        auto_transcribe: bool,
+    ):
+        try:
+            saved_name, saved_transcript = qwen3_engine.save_reference_voice(
+                preset_voice=preset_voice,
+                uploaded_audio_path=uploaded_audio,
+                voice_name=save_voice_name,
+                transcript=ref_text,
+                auto_transcribe=auto_transcribe,
+            )
+            gr.Info(f"Saved '{saved_name}' to voices/samples.json")
+            choices = get_voice_choices()
+            return (
+                gr.Dropdown(choices=choices, value=saved_name, label="Preset Reference Voice (from ./voices directory)"),
+                saved_transcript,
+                "",
+            )
+        except Exception as e:
+            raise gr.Error(str(e))
 
     def get_cache_status_text(note: Optional[str] = None) -> str:
         cache_size = format_bytes(get_dir_size(GRADIO_CACHE_DIR))
@@ -98,15 +124,56 @@ def create_app(
     def on_refresh_gradio_cache():
         return get_cache_status_text()
 
+    def format_duration_seconds(seconds: float) -> str:
+        mins = int(seconds // 60)
+        rem = seconds % 60
+        return f"{mins:02d}:{rem:06.3f}"
+
+    def build_qwen3_audio_and_metrics(raw_audio_tuple, base_metrics: dict, speed: float):
+        sr, raw_np = raw_audio_tuple
+        resolved_speed = float(speed) if speed is not None else 1.0
+        processed_np = adjust_output_speed(raw_np, sr, resolved_speed)
+        duration_str = (
+            format_duration_seconds(len(processed_np) / sr)
+            if abs(resolved_speed - 1.0) > 1e-3 and sr > 0
+            else base_metrics["duration"]
+        )
+        speed_note = (
+            f"**Speed:** {resolved_speed:.2f}x | "
+            if abs(resolved_speed - 1.0) > 1e-3
+            else ""
+        )
+        metrics_md = (
+            f"**Model:** `{base_metrics['model_id']}` ({base_metrics['variant']}) | "
+            f"{speed_note}"
+            f"**Audio Duration:** {duration_str} | "
+            f"**Generation Time:** {base_metrics['processing_time']} | "
+            f"**Real-time Factor:** {base_metrics['real_time_factor']}"
+        )
+        return (sr, processed_np), metrics_md
+
+    def on_qwen3_speed_change(
+        qwen3_speed: float,
+        raw_audio_tuple,
+        raw_metrics: Optional[dict],
+    ):
+        if raw_audio_tuple is None or not raw_metrics:
+            return gr.update(), gr.update()
+        return build_qwen3_audio_and_metrics(raw_audio_tuple, raw_metrics, qwen3_speed)
+
     def generate_speech(
         model_choice: str,
         text: str,
-        # CosyVoice inputs
+        # Qwen3-TTS inputs
+        qwen3_model_id: str,
         preset_voice: Optional[str],
         uploaded_audio: Optional[str],
         ref_text: Optional[str],
-        instruct_text: Optional[str],
         auto_transcribe: bool,
+        qwen3_speaker: str,
+        qwen3_lang: str,
+        qwen3_instruct: Optional[str],
+        qwen3_speed: float,
         # Kokoro inputs
         kokoro_voice: str,
         kokoro_speed: float,
@@ -130,60 +197,68 @@ def create_app(
                     f"**Real-time Factor:** {metrics['real_time_factor']}"
                 )
 
-                return audio_tuple, metrics_md
+                return audio_tuple, metrics_md, None, None
 
             except Exception as e:
                 logger.exception("Kokoro synthesis error")
                 raise gr.Error(f"Kokoro generation failed: {str(e)}")
 
         else:
-            # CosyVoice flow
-            ref_path = cosy_engine.resolve_reference_audio_path(
-                preset_voice=preset_voice,
-                uploaded_audio_path=uploaded_audio,
-            )
-
-            if not ref_path:
-                raise gr.Error(
-                    "Reference audio is required for CosyVoice 3. "
-                    "Please either upload an audio file or select a preset voice from the 'voices/' directory."
+            variant = infer_qwen3_variant(qwen3_model_id or qwen3_engine.model_id)
+            ref_path = None
+            if variant == "base":
+                ref_path = qwen3_engine.resolve_reference_audio_path(
+                    preset_voice=preset_voice,
+                    uploaded_audio_path=uploaded_audio,
                 )
+                if not ref_path:
+                    raise gr.Error(
+                        "Reference audio is required for Qwen3-TTS Base voice cloning. "
+                        "Please either upload an audio file or select a preset voice from the 'voices/' directory."
+                    )
 
             try:
-                audio_tuple, metrics = cosy_engine.synthesize(
+                raw_audio_tuple, base_metrics = qwen3_engine.synthesize(
                     text=text,
-                    ref_audio_path=str(ref_path),
+                    model_id=qwen3_model_id,
+                    ref_audio_path=str(ref_path) if ref_path else None,
                     ref_text=ref_text,
-                    instruct_text=instruct_text,
+                    speaker=qwen3_speaker,
+                    instruct_text=qwen3_instruct,
+                    lang_code=qwen3_lang or "auto",
                     auto_transcribe=auto_transcribe,
+                    speed=1.0,
                 )
 
-                metrics_md = (
-                    f"**Model:** Fun-CosyVoice3 | "
-                    f"**Audio Duration:** {metrics['duration']} | "
-                    f"**Generation Time:** {metrics['processing_time']} | "
-                    f"**Real-time Factor:** {metrics['real_time_factor']}"
+                processed_tuple, metrics_md = build_qwen3_audio_and_metrics(
+                    raw_audio_tuple,
+                    base_metrics,
+                    qwen3_speed,
                 )
 
-                return audio_tuple, metrics_md
+                return processed_tuple, metrics_md, raw_audio_tuple, base_metrics
 
             except Exception as e:
-                logger.exception("CosyVoice synthesis error")
-                raise gr.Error(f"CosyVoice generation failed: {str(e)}")
+                logger.exception("Qwen3-TTS synthesis error")
+                raise gr.Error(f"Qwen3-TTS generation failed: {str(e)}")
 
     custom_css = """
     .gradio-container { max-width: 1100px !important; margin: 0 auto !important; }
     .header-box { padding: 1.5rem; border-radius: 0.75rem; background: linear-gradient(135deg, rgba(59,130,246,0.1), rgba(147,51,234,0.1)); margin-bottom: 1.5rem; }
     """
 
-    initial_model_choice = "Kokoro (82M)" if is_kokoro_model(manager.default_model) else "CosyVoice 3 (0.5B)"
+    initial_model_choice = "Kokoro (82M)" if is_kokoro_model(manager.default_model) else "Qwen3-TTS"
+    initial_qwen_variant = infer_qwen3_variant(qwen3_engine.model_id)
 
-    with gr.Blocks(title="MLX TTS Local Server - CosyVoice & Kokoro", css=custom_css) as demo:
+    with gr.Blocks(title="MLX TTS Local Server - Qwen3-TTS & Kokoro", css=custom_css) as demo:
+        raw_audio_state = gr.State(None)
+        raw_metrics_state = gr.State(None)
+
         with gr.Column(elem_classes=["header-box"]):
             gr.Markdown(
                 """
                 # 🎙️ MLX Local TTS Server
-                **Apple Silicon MLX Acceleration** • Dual Model Support: **Fun-CosyVoice3 (0.5B)** & **Kokoro-82M (bf16)**
+                **Apple Silicon MLX Acceleration** • Dual Model Support: **Qwen3-TTS (0.6B / 1.7B)** & **Kokoro-82M (bf16)**
                 *All model weights, uploads, and temporary files are cached strictly in `./.cache`.*
                 """
             )
@@ -191,7 +266,7 @@ def create_app(
         with gr.Row():
             with gr.Column(scale=3):
                 model_selector = gr.Radio(
-                    choices=["CosyVoice 3 (0.5B)", "Kokoro (82M)"],
+                    choices=["Qwen3-TTS", "Kokoro (82M)"],
                     value=initial_model_choice,
                     label="🧠 Select TTS Architecture",
                     interactive=True,
@@ -201,56 +276,89 @@ def create_app(
                     label="Input Text",
                     placeholder="Enter the text you want the model to speak...",
                     lines=4,
-                    value="Hello! This is text-to-speech running locally on Apple Silicon with MLX.",
+                    value="",
                 )
 
-                gr.Examples(
-                    examples=[
-                        ["Hello! This is text-to-speech running locally on Apple Silicon with MLX."],
-                        ["The quick brown fox jumps over the lazy dog."],
-                        ["Kokoro 82M is ultra lightweight, fast, and generates natural-sounding speech."],
-                        ["CosyVoice 3 supports zero-shot voice cloning with natural multilingual clarity."],
-                    ],
-                    inputs=text_input,
-                    label="Sample Prompts",
-                )
+                # Controls specific to Qwen3-TTS
+                with gr.Group(visible=(initial_model_choice == "Qwen3-TTS")) as qwen3_controls_group:
+                    gr.Markdown("### 🎤 Qwen3-TTS Controls")
 
-                # Controls specific to CosyVoice
-                with gr.Group(visible=(initial_model_choice == "CosyVoice 3 (0.5B)")) as cosy_controls_group:
-                    gr.Markdown("### 🎤 Reference Voice (Speaker Timbre for CosyVoice 3)")
+                    qwen3_choices = list(QWEN3_TTS_MODEL_CHOICES)
+                    if not any(val == qwen3_engine.model_id for _, val in qwen3_choices):
+                        qwen3_choices.insert(0, (qwen3_engine.model_id, qwen3_engine.model_id))
 
-                    initial_choices = get_voice_choices()
-                    preset_voice_dropdown = gr.Dropdown(
-                        choices=initial_choices,
-                        value=None,
-                        label="Preset Voice (from ./voices directory)",
+                    qwen3_model_dropdown = gr.Dropdown(
+                        choices=qwen3_choices,
+                        value=qwen3_engine.model_id,
+                        label="Qwen3-TTS Checkpoint (Base / CustomVoice / VoiceDesign)",
                         interactive=True,
+                        allow_custom_value=False,
                     )
 
-                    with gr.Row():
-                        refresh_btn = gr.Button("🔄 Refresh voices/ folder", size="sm")
-
-                    audio_upload = gr.Audio(
-                        label="Or Upload Custom Reference Audio (WAV/MP3/M4A)",
-                        type="filepath",
-                        sources=["upload", "microphone"],
+                    qwen3_lang_dropdown = gr.Dropdown(
+                        choices=QWEN3_TTS_LANGUAGES,
+                        value="auto",
+                        label="Language",
+                        interactive=True,
+                        allow_custom_value=True,
                     )
 
-                    with gr.Accordion("⚙️ Style & Advanced Controls", open=False):
-                        instruct_input = gr.Textbox(
-                            label="Style / Tone / Speed Instruction (Native Instruct Mode)",
-                            placeholder="e.g. Speak slowly and calmly in a relaxed tone, or Speak with high energy",
-                            lines=1,
+                    with gr.Group(visible=(initial_qwen_variant == "base")) as qwen3_base_group:
+                        initial_choices = get_voice_choices()
+                        preset_voice_dropdown = gr.Dropdown(
+                            choices=initial_choices,
+                            value=None,
+                            label="Preset Reference Voice (from ./voices directory)",
+                            interactive=True,
                         )
+
+                        with gr.Row():
+                            refresh_btn = gr.Button("🔄 Refresh voices/ folder", size="sm")
+
+                        audio_upload = gr.Audio(
+                            label="Or Upload Custom Reference Audio (WAV/MP3/M4A)",
+                            type="filepath",
+                            sources=["upload", "microphone"],
+                        )
+
                         ref_text_input = gr.Textbox(
-                            label="Reference Audio Transcript (Optional - for Zero-Shot mode)",
-                            placeholder="Exact words spoken in the reference audio clip (optional)",
-                            lines=1,
+                            label="Reference Audio Transcript (Recommended for Base Voice Cloning)",
+                            placeholder="Exact words spoken in the reference audio clip (auto-loaded from voices/samples.json when available)",
+                            lines=2,
                         )
                         auto_whisper_chk = gr.Checkbox(
                             label="Auto-transcribe reference audio with local Whisper (if no transcript provided)",
                             value=False,
                         )
+                        with gr.Row():
+                            save_voice_name_input = gr.Textbox(
+                                label="Save Uploaded Clip As (optional)",
+                                placeholder="e.g. alice.wav (uses selected/uploaded filename if blank)",
+                                lines=1,
+                                scale=2,
+                            )
+                            save_voice_btn = gr.Button(
+                                "💾 Save to voices/ & samples.json",
+                                size="sm",
+                                variant="secondary",
+                                scale=1,
+                            )
+
+                    with gr.Group(visible=(initial_qwen_variant == "custom_voice")) as qwen3_speaker_group:
+                        qwen3_speaker_dropdown = gr.Dropdown(
+                            choices=QWEN3_TTS_SPEAKERS,
+                            value=DEFAULT_QWEN3_SPEAKER,
+                            label="Speaker (CustomVoice models)",
+                            interactive=True,
+                            allow_custom_value=True,
+                        )
+
+                    qwen3_instruct_input = gr.Textbox(
+                        label="Style / Emotion / Voice Design Instruction",
+                        placeholder="e.g. Speak warmly and excitedly (CustomVoice), or A cheerful young female voice with bright energy (VoiceDesign)",
+                        lines=2,
+                        visible=(initial_qwen_variant != "base"),
+                    )
 
                 # Controls specific to Kokoro
                 with gr.Group(visible=(initial_model_choice == "Kokoro (82M)")) as kokoro_controls_group:
@@ -278,9 +386,8 @@ def create_app(
                         "- **Speed:** Set to **1.1x - 1.15x** to break the slower, formal reading cadence."
                     )
 
-                generate_btn = gr.Button("⚡ Generate Speech", variant="primary", size="lg")
-
             with gr.Column(scale=2):
+                generate_btn = gr.Button("⚡ Generate Speech", variant="primary", size="lg")
                 gr.Markdown("### 🔊 Generated Audio")
                 audio_output = gr.Audio(
                     label="Output Player",
@@ -292,18 +399,26 @@ def create_app(
                     value="*Ready to generate audio.*",
                     label="Performance Metrics",
                 )
+                qwen3_speed_slider = gr.Slider(
+                    minimum=0.75,
+                    maximum=1.5,
+                    value=1.0,
+                    step=0.05,
+                    label="Output Speed Post-Processing (re-processes existing output immediately)",
+                    interactive=True,
+                    visible=(initial_model_choice == "Qwen3-TTS"),
+                )
 
                 with gr.Accordion("ℹ️ Server & Cache Information", open=True):
                     server_info_md = gr.Markdown(
                         f"""
                         - **Supported Models:**
-                          - `CosyVoice 3`: `{cosy_engine.model_id}`
+                          - `Qwen3-TTS`: `{qwen3_engine.model_id}`
                           - `Kokoro-82M`: `{kokoro_engine.model_id}`
                         - **Default Model:** `{manager.default_model}`
                         - **Local Cache:** `{CACHE_DIR}`
                         - **Voices Directory:** `{VOICES_DIR}`
                         - **Sample Rate:** `24 kHz`
-                        - **API Docs:** Access `/docs` for FastAPI Swagger docs.
                         - **OpenAI Compatible:** `POST /v1/audio/speech`
                         """
                     )
@@ -313,18 +428,32 @@ def create_app(
                         clear_cache_btn = gr.Button("🗑️ Clear Gradio Cache", size="sm", variant="secondary")
                         refresh_cache_btn = gr.Button("🔄 Refresh Size", size="sm", variant="secondary")
 
-        # Dynamic toggle between CosyVoice and Kokoro controls
         def on_model_toggle(selected_model: str):
-            is_cosy = "CosyVoice" in selected_model
+            is_qwen = "Qwen3" in selected_model
             return (
-                gr.update(visible=is_cosy),
-                gr.update(visible=not is_cosy),
+                gr.update(visible=is_qwen),
+                gr.update(visible=not is_qwen),
+                gr.update(visible=is_qwen),
+            )
+
+        def on_qwen3_checkpoint_change(model_id: str):
+            variant = infer_qwen3_variant(model_id or qwen3_engine.model_id)
+            return (
+                gr.update(visible=(variant == "base")),
+                gr.update(visible=(variant == "custom_voice")),
+                gr.update(visible=(variant != "base")),
             )
 
         model_selector.change(
             fn=on_model_toggle,
             inputs=model_selector,
-            outputs=[cosy_controls_group, kokoro_controls_group],
+            outputs=[qwen3_controls_group, kokoro_controls_group, qwen3_speed_slider],
+        )
+
+        qwen3_model_dropdown.change(
+            fn=on_qwen3_checkpoint_change,
+            inputs=qwen3_model_dropdown,
+            outputs=[qwen3_base_group, qwen3_speaker_group, qwen3_instruct_input],
         )
 
         refresh_btn.click(fn=refresh_voices, outputs=preset_voice_dropdown)
@@ -332,6 +461,17 @@ def create_app(
             fn=on_voice_selected,
             inputs=preset_voice_dropdown,
             outputs=ref_text_input,
+        )
+        save_voice_btn.click(
+            fn=on_save_reference_voice,
+            inputs=[
+                preset_voice_dropdown,
+                audio_upload,
+                save_voice_name_input,
+                ref_text_input,
+                auto_whisper_chk,
+            ],
+            outputs=[preset_voice_dropdown, ref_text_input, save_voice_name_input],
         )
 
         clear_cache_btn.click(
@@ -343,20 +483,30 @@ def create_app(
             outputs=cache_status_md,
         )
 
+        qwen3_speed_slider.change(
+            fn=on_qwen3_speed_change,
+            inputs=[qwen3_speed_slider, raw_audio_state, raw_metrics_state],
+            outputs=[audio_output, metrics_output],
+        )
+
         generate_btn.click(
             fn=generate_speech,
             inputs=[
                 model_selector,
                 text_input,
+                qwen3_model_dropdown,
                 preset_voice_dropdown,
                 audio_upload,
                 ref_text_input,
-                instruct_input,
                 auto_whisper_chk,
+                qwen3_speaker_dropdown,
+                qwen3_lang_dropdown,
+                qwen3_instruct_input,
+                qwen3_speed_slider,
                 kokoro_voice_dropdown,
                 kokoro_speed_slider,
             ],
-            outputs=[audio_output, metrics_output],
+            outputs=[audio_output, metrics_output, raw_audio_state, raw_metrics_state],
         )
 
     # Attach FastAPI endpoints onto demo.app for OpenAI compatibility and health check
@@ -368,16 +518,16 @@ def create_app(
             "status": "healthy",
             "default_model": manager.default_model,
             "models": {
-                "cosy_voice": {
-                    "id": cosy_engine.model_id,
-                    "loaded": cosy_engine.is_loaded,
+                "qwen3_tts": {
+                    "id": qwen3_engine.model_id,
+                    "loaded": qwen3_engine.is_loaded,
                 },
                 "kokoro": {
                     "id": kokoro_engine.model_id,
                     "loaded": kokoro_engine.is_loaded,
                 },
             },
-            "preset_voices": cosy_engine.list_preset_voices(),
+            "preset_voices": qwen3_engine.list_preset_voices(),
             "kokoro_voices_count": len(KOKORO_VOICE_CHOICES),
             "cache_dir": str(CACHE_DIR),
             "gradio_cache_dir": str(GRADIO_CACHE_DIR),
@@ -410,24 +560,49 @@ def create_app(
                     speed=speed,
                 )
             else:
-                ref_path = cosy_engine.resolve_reference_audio_path(preset_voice=req.voice)
-                if not ref_path:
-                    preset_voices = cosy_engine.list_preset_voices()
-                    if preset_voices:
-                        ref_path = VOICES_DIR / preset_voices[0]
-                    else:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=(
-                                "No reference voice available for CosyVoice. Please place a reference audio file (.wav/.mp3) "
-                                "in the 'voices/' directory or specify a valid voice."
-                            ),
-                        )
-
-                (sample_rate, audio_np), _ = cosy_engine.synthesize(
-                    text=req.input,
-                    ref_audio_path=str(ref_path),
+                checkpoint_id = (
+                    resolve_model_alias(req.model)
+                    if req.model and is_qwen3_model(req.model)
+                    else qwen3_engine.model_id
                 )
+                variant = infer_qwen3_variant(checkpoint_id)
+
+                resolved_speed = req.speed if req.speed is not None else 1.0
+                if variant == "custom_voice":
+                    (sample_rate, audio_np), _ = qwen3_engine.synthesize(
+                        text=req.input,
+                        model_id=checkpoint_id,
+                        speaker=req.voice or DEFAULT_QWEN3_SPEAKER,
+                        speed=resolved_speed,
+                    )
+                elif variant == "voice_design":
+                    (sample_rate, audio_np), _ = qwen3_engine.synthesize(
+                        text=req.input,
+                        model_id=checkpoint_id,
+                        instruct_text=req.voice or "A natural, clear speaking voice.",
+                        speed=resolved_speed,
+                    )
+                else:
+                    ref_path = qwen3_engine.resolve_reference_audio_path(preset_voice=req.voice)
+                    if not ref_path:
+                        preset_voices = qwen3_engine.list_preset_voices()
+                        if preset_voices:
+                            ref_path = VOICES_DIR / preset_voices[0]
+                        else:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    "No reference voice available for Qwen3-TTS Base. Please place a reference audio file (.wav/.mp3) "
+                                    "in the 'voices/' directory or specify a valid voice."
+                                ),
+                            )
+
+                    (sample_rate, audio_np), _ = qwen3_engine.synthesize(
+                        text=req.input,
+                        model_id=checkpoint_id,
+                        ref_audio_path=str(ref_path),
+                        speed=resolved_speed,
+                    )
 
             buffer = io.BytesIO()
             output_format = req.response_format.lower() if req.response_format else "wav"

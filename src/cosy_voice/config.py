@@ -53,23 +53,58 @@ def ensure_unidic_mecab():
 ensure_unidic_mecab()
 
 # Default server and model configurations
-COSYVOICE_MODEL_ID = "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16"
+QWEN3_TTS_MODEL_ID = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
 KOKORO_MODEL_ID = "mlx-community/Kokoro-82M-bf16"
-DEFAULT_MODEL_ID = COSYVOICE_MODEL_ID
+WHISPER_MODEL_ID = "/Users/ushnaksaha/.cache/huggingface/hub/models--mlx-community--whisper-small-mlx"
+DEFAULT_MODEL_ID = QWEN3_TTS_MODEL_ID
 DEFAULT_KOKORO_VOICE = "af_heart"
+DEFAULT_QWEN3_SPEAKER = "Ryan"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7860
 SAMPLE_RATE = 24000
 
 # Supported model aliases
 SUPPORTED_MODELS = {
-    "cosy-voice": COSYVOICE_MODEL_ID,
-    "cosyvoice": COSYVOICE_MODEL_ID,
-    "cosy": COSYVOICE_MODEL_ID,
-    "fun-cosyvoice3": COSYVOICE_MODEL_ID,
+    "qwen3": QWEN3_TTS_MODEL_ID,
+    "qwen3-tts": QWEN3_TTS_MODEL_ID,
+    "qwen3_tts": QWEN3_TTS_MODEL_ID,
+    "qwen": QWEN3_TTS_MODEL_ID,
     "kokoro": KOKORO_MODEL_ID,
     "kokoro-82m": KOKORO_MODEL_ID,
 }
+
+QWEN3_TTS_MODEL_CHOICES = [
+    ("🎙️ Base 1.7B (bf16) — Best Voice Cloning", "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"),
+    ("⚡ Base 0.6B (bf16) — Fast Voice Cloning", "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"),
+    ("🎭 CustomVoice 1.7B (bf16) — Preset Speakers + Emotion", "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"),
+    ("🎭 CustomVoice 0.6B (bf16) — Fast Preset Speakers", "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16"),
+    ("🎭 CustomVoice 1.7B (6-bit) — Quantized Preset Speakers", "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit"),
+    ("✨ VoiceDesign 1.7B (bf16) — Create Voice from Prompt", "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"),
+]
+
+QWEN3_TTS_SPEAKERS = [
+    "Ryan",
+    "Aiden",
+    "Vivian",
+    "Serena",
+    "Uncle_Fu",
+    "Dylan",
+    "Eric",
+]
+
+QWEN3_TTS_LANGUAGES = [
+    "auto",
+    "english",
+    "chinese",
+    "japanese",
+    "korean",
+    "german",
+    "french",
+    "russian",
+    "portuguese",
+    "spanish",
+    "italian",
+]
 
 KOKORO_VOICE_CHOICES = [
     # Curated Casual & Conversational Blends (American)
@@ -147,15 +182,54 @@ KOKORO_VOICE_CHOICES = [
 
 
 def resolve_model_alias(name_or_id: str) -> str:
-    """Resolve a friendly alias (e.g. 'kokoro', 'cosy-voice') to its HuggingFace model ID."""
-    key = name_or_id.strip().lower()
-    return SUPPORTED_MODELS.get(key, name_or_id.strip())
+    """Resolve a friendly alias or UI label to its HuggingFace model ID."""
+    cleaned = name_or_id.strip()
+    label_map = {label: model_id for label, model_id in QWEN3_TTS_MODEL_CHOICES}
+    if cleaned in label_map:
+        return label_map[cleaned]
+    key = cleaned.lower()
+    return SUPPORTED_MODELS.get(key, cleaned)
 
 
 def is_kokoro_model(name_or_id: str) -> bool:
     """Check if the given model name or ID refers to a Kokoro model."""
     normalized = name_or_id.strip().lower()
     return "kokoro" in normalized
+
+
+def is_qwen3_model(name_or_id: str) -> bool:
+    """Check if the given model name or ID refers to a Qwen3-TTS model."""
+    normalized = name_or_id.strip().lower()
+    return "qwen" in normalized
+
+
+def resolve_hf_cache_model_path(model_path_or_id: str) -> str:
+    """Resolve a Hugging Face cache repo directory (models--org--repo) to its snapshot dir."""
+    candidate = Path(model_path_or_id).expanduser()
+    if (candidate / "config.json").is_file():
+        return str(candidate)
+
+    snapshots_dir = candidate / "snapshots"
+    if snapshots_dir.is_dir():
+        ref_main = candidate / "refs" / "main"
+        if ref_main.is_file():
+            revision = ref_main.read_text(encoding="utf-8").strip()
+            snap_dir = snapshots_dir / revision
+            if (snap_dir / "config.json").is_file():
+                return str(snap_dir)
+
+        snap_candidates = [
+            p for p in snapshots_dir.iterdir()
+            if p.is_dir() and (p / "config.json").is_file()
+        ]
+        if snap_candidates:
+            snap_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return str(snap_candidates[0])
+
+    if candidate.name.startswith("models--") and not candidate.exists():
+        return candidate.name.removeprefix("models--").replace("--", "/", 1)
+
+    return model_path_or_id
 
 
 def get_dir_size(directory: Path) -> int:

@@ -1,16 +1,21 @@
 [project]
 name = "cosy-voice"
 version = "0.1.0"
-description = "Self-contained local server for Fun-CosyVoice3-0.5B and Kokoro-82M on Apple Silicon MLX"
+description = "Self-contained local server for Qwen3-TTS, Fun-CosyVoice3-0.5B, and Kokoro-82M on Apple Silicon MLX"
 readme = "README.md"
 authors = [
     { name = "SahaUshnak", email = "ushnaks@cogneus.ai" }
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "misaki[ja,zh]>=0.9.4",
-    "mlx-audio-plus>=0.1.8",
+    "gradio>=5.0.0,<6.0.0",
+    "librosa>=0.11.0",
+    "misaki[en,ja,zh]>=0.9.4",
+    "mistral-common[audio]",
+    "mlx-audio[server,sts,stt]>=0.6.9",
+    "pyloudnorm>=0.1.1",
     "pyopenjtalk>=0.4.1",
+    "soundfile>=0.13.1",
     "unidic-lite>=1.0.8",
 ]
 

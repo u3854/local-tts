@@ -1,7 +1,11 @@
-"""CosyVoice3 inference engine for Apple Silicon MLX."""
+"""Qwen3-TTS and Kokoro-82M inference engines for Apple Silicon MLX."""
 
 import gc
+import io
+import json
 import logging
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -11,13 +15,16 @@ import numpy as np
 
 # Ensure config is imported first to set cache directory environment variables
 from .config import (
-    COSYVOICE_MODEL_ID,
     DEFAULT_KOKORO_VOICE,
-    DEFAULT_MODEL_ID,
+    DEFAULT_QWEN3_SPEAKER,
     KOKORO_MODEL_ID,
+    QWEN3_TTS_MODEL_ID,
     SAMPLE_RATE,
     VOICES_DIR,
+    WHISPER_MODEL_ID,
     is_kokoro_model,
+    resolve_hf_cache_model_path,
+    resolve_model_alias,
 )
 
 logger = logging.getLogger(__name__)
@@ -25,10 +32,81 @@ logger = logging.getLogger(__name__)
 SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a", ".ogg"}
 
 
-class CosyVoiceEngine:
-    """Wrapper around MLX CosyVoice3 TTS model."""
+def infer_qwen3_variant(model_id: str) -> str:
+    """Infer Qwen3-TTS variant ('base', 'custom_voice', or 'voice_design') from model ID."""
+    resolved = resolve_model_alias(model_id) if model_id else ""
+    lower = resolved.lower()
+    if "voicedesign" in lower or "voice_design" in lower or "voice-design" in lower:
+        return "voice_design"
+    if "customvoice" in lower or "custom_voice" in lower or "custom-voice" in lower:
+        return "custom_voice"
+    return "base"
 
-    def __init__(self, model_id: str = DEFAULT_MODEL_ID):
+
+def _build_atempo_filter(speed: float) -> str:
+    """Build an ffmpeg atempo filter chain supporting any positive speed factor."""
+    factors: List[float] = []
+    remaining = float(speed)
+    while remaining < 0.5:
+        factors.append(0.5)
+        remaining /= 0.5
+    while remaining > 2.0:
+        factors.append(2.0)
+        remaining /= 2.0
+    factors.append(remaining)
+    return ",".join(f"atempo={f:.6f}" for f in factors)
+
+
+def adjust_output_speed(audio: np.ndarray, sample_rate: int, speed: float = 1.0) -> np.ndarray:
+    """Adjust output audio speed while preserving pitch via ffmpeg WSOLA (or librosa fallback)."""
+    rate = float(speed) if speed is not None else 1.0
+    if rate <= 0:
+        raise ValueError("Output speed must be positive.")
+    if abs(rate - 1.0) <= 1e-3:
+        return audio
+
+    mono = np.asarray(audio, dtype=np.float32).squeeze()
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        import soundfile as sf
+
+        buf = io.BytesIO()
+        sf.write(buf, mono, sample_rate, format="WAV", subtype="FLOAT")
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "wav",
+                "-i",
+                "pipe:0",
+                "-filter:a",
+                _build_atempo_filter(rate),
+                "-f",
+                "wav",
+                "-acodec",
+                "pcm_f32le",
+                "pipe:1",
+            ],
+            input=buf.getvalue(),
+            capture_output=True,
+            check=True,
+        )
+        stretched, _ = sf.read(io.BytesIO(proc.stdout), dtype="float32")
+        return np.clip(np.asarray(stretched, dtype=np.float32), -1.0, 1.0)
+
+    import librosa
+
+    stretched = librosa.effects.time_stretch(mono, rate=rate)
+    return np.clip(np.asarray(stretched, dtype=np.float32), -1.0, 1.0)
+
+
+class Qwen3TTSEngine:
+    """Wrapper around MLX Qwen3-TTS models (Base voice cloning, CustomVoice, VoiceDesign)."""
+
+    def __init__(self, model_id: str = QWEN3_TTS_MODEL_ID):
         self.model_id = model_id
         self._model = None
         self._lock = threading.Lock()
@@ -37,29 +115,32 @@ class CosyVoiceEngine:
     def is_loaded(self) -> bool:
         return self._model is not None
 
-    def load_model(self):
-        """Load and cache the model."""
-        if self._model is None:
-            with self._lock:
-                if self._model is None:
-                    logger.info(f"Loading CosyVoice3 model: {self.model_id}")
-                    from mlx_audio.tts.utils import load_model as mlx_load_model
+    def load_model(self, model_id: Optional[str] = None):
+        """Load and cache the Qwen3-TTS model, swapping if a different checkpoint is requested."""
+        target = resolve_model_alias(model_id) if model_id and model_id.strip() else self.model_id
+        with self._lock:
+            if self._model is not None and self.model_id == target:
+                return self._model
 
-                    self._model = mlx_load_model(self.model_id)
-                    logger.info("CosyVoice3 model loaded successfully.")
-        return self._model
+            if self._model is not None and self.model_id != target:
+                logger.info(f"Unloading previous Qwen3-TTS model: {self.model_id}")
+                self._model = None
+                gc.collect()
+                mx.clear_cache()
+
+            self.model_id = target
+            logger.info(f"Loading Qwen3-TTS model: {self.model_id}")
+            from mlx_audio.tts.utils import load_model as mlx_load_model
+
+            self._model = mlx_load_model(self.model_id)
+            logger.info("Qwen3-TTS model loaded successfully.")
+            return self._model
 
     def get_transcripts(self) -> Dict[str, str]:
-        """
-        Load transcripts from JSON files (e.g. samples.json, voices.json)
-        or individual .txt companion files in VOICES_DIR.
-        """
+        """Load transcripts from JSON metadata files or companion .txt files in VOICES_DIR."""
         transcripts: Dict[str, str] = {}
         if not VOICES_DIR.exists():
             return transcripts
-
-        # 1. Check for JSON metadata files
-        import json
 
         for json_file in VOICES_DIR.glob("*.json"):
             try:
@@ -74,7 +155,6 @@ class CosyVoiceEngine:
             except Exception as e:
                 logger.warning(f"Error reading transcript JSON {json_file}: {e}")
 
-        # 2. Check for companion .txt files (e.g. man-1.txt or man-1.wav.txt)
         for audio_file in self.list_preset_voices():
             stem_txt = VOICES_DIR / f"{Path(audio_file).stem}.txt"
             full_txt = VOICES_DIR / f"{audio_file}.txt"
@@ -93,8 +173,76 @@ class CosyVoiceEngine:
 
     def get_transcript_for_voice(self, voice_filename: str) -> Optional[str]:
         """Get the transcript for a specific voice filename if available."""
-        transcripts = self.get_transcripts()
-        return transcripts.get(voice_filename)
+        return self.get_transcripts().get(voice_filename)
+
+    def save_transcript_for_voice(self, voice_filename: str, transcript: str) -> Path:
+        """Insert or update a voice transcript entry in voices/samples.json."""
+        VOICES_DIR.mkdir(parents=True, exist_ok=True)
+        samples_path = VOICES_DIR / "samples.json"
+
+        data: Dict[str, Any] = {}
+        if samples_path.is_file():
+            try:
+                with open(samples_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
+            except Exception as e:
+                raise RuntimeError(f"Failed to read existing samples.json: {e}") from e
+
+        data[voice_filename] = transcript.strip()
+        with open(samples_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+
+        return samples_path
+
+    def save_reference_voice(
+        self,
+        preset_voice: Optional[str] = None,
+        uploaded_audio_path: Optional[str] = None,
+        voice_name: Optional[str] = None,
+        transcript: Optional[str] = None,
+        auto_transcribe: bool = False,
+    ) -> Tuple[str, str]:
+        """Save an uploaded audio clip (if provided) and/or its transcript into voices/samples.json."""
+        VOICES_DIR.mkdir(parents=True, exist_ok=True)
+
+        if uploaded_audio_path and Path(uploaded_audio_path).is_file():
+            src_path = Path(uploaded_audio_path)
+            src_ext = src_path.suffix.lower() or ".wav"
+            raw_name = voice_name.strip() if voice_name and voice_name.strip() else src_path.name
+            safe_name = Path(raw_name).name
+            if not safe_name or safe_name in {".", ".."} or "/" in raw_name or "\\" in raw_name:
+                raise ValueError("Invalid voice filename.")
+            if Path(safe_name).suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                safe_name = f"{safe_name}{src_ext}"
+            if Path(safe_name).suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                raise ValueError(f"Unsupported audio format: {Path(safe_name).suffix}")
+
+            target_path = VOICES_DIR / safe_name
+            if src_path.resolve() != target_path.resolve():
+                shutil.copy2(src_path, target_path)
+            target_filename = safe_name
+        elif preset_voice:
+            target_path = VOICES_DIR / preset_voice
+            if not target_path.is_file():
+                raise ValueError(f"Preset voice '{preset_voice}' was not found in voices/.")
+            target_filename = preset_voice
+        else:
+            raise ValueError("Select a preset voice or upload an audio file first.")
+
+        resolved_transcript = transcript.strip() if transcript and transcript.strip() else ""
+        if not resolved_transcript and auto_transcribe:
+            resolved_transcript = self._transcribe_reference_audio(target_path) or ""
+
+        if not resolved_transcript:
+            raise ValueError(
+                "Please enter a transcript (or enable Auto-transcribe with Whisper) before saving."
+            )
+
+        self.save_transcript_for_voice(target_filename, resolved_transcript)
+        return target_filename, resolved_transcript
 
     def list_preset_voices(self) -> List[str]:
         """Scan the voices/ directory and return all detected audio files."""
@@ -107,7 +255,6 @@ class CosyVoiceEngine:
         ]
         voices.sort()
         return voices
-
 
     def resolve_reference_audio_path(
         self,
@@ -125,67 +272,92 @@ class CosyVoiceEngine:
 
         return None
 
+    def _transcribe_reference_audio(self, ref_path: Path) -> Optional[str]:
+        """Transcribe reference audio locally with MLX Whisper."""
+        stt_target = resolve_hf_cache_model_path(WHISPER_MODEL_ID)
+        logger.info(f"Auto-transcribing reference audio with Whisper: {stt_target}")
+        from mlx_audio.stt import load as load_stt_model
+
+        stt_model = load_stt_model(stt_target)
+        try:
+            result = stt_model.generate(str(ref_path))
+            text = (getattr(result, "text", "") or "").strip()
+            logger.info(f"Whisper transcription: {text}")
+            return text or None
+        finally:
+            del stt_model
+            gc.collect()
+            mx.clear_cache()
+
     def synthesize(
         self,
         text: str,
+        model_id: Optional[str] = None,
         ref_audio_path: Optional[str] = None,
         ref_text: Optional[str] = None,
+        speaker: Optional[str] = None,
         instruct_text: Optional[str] = None,
+        lang_code: str = "auto",
         auto_transcribe: bool = False,
+        speed: float = 1.0,
     ) -> Tuple[Tuple[int, np.ndarray], Dict[str, Any]]:
-        """
-        Synthesize speech using CosyVoice3.
-
-        Returns:
-            ((sample_rate, audio_numpy_array), metrics_dict)
-        """
+        """Synthesize speech using Qwen3-TTS (Base, CustomVoice, or VoiceDesign)."""
         if not text or not text.strip():
             raise ValueError("Input text cannot be empty.")
 
-        if not ref_audio_path:
-            raise ValueError(
-                "Reference audio is required for CosyVoice 3. "
-                "Please upload an audio file or select a preset voice from the 'voices/' directory."
-            )
-
-        ref_path = Path(ref_audio_path)
-        if not ref_path.exists():
-            raise FileNotFoundError(f"Reference audio not found at: {ref_path}")
-
-        # Ensure model is ready
-        model = self.load_model()
-
-        # Load reference audio
-        from mlx_audio.tts.generate import load_audio
-
-        ref_audio = load_audio(
-            str(ref_path),
-            sample_rate=SAMPLE_RATE,
-            volume_normalize=True,
+        model = self.load_model(model_id=model_id)
+        variant = getattr(getattr(model, "config", None), "tts_model_type", None) or infer_qwen3_variant(
+            self.model_id
         )
+        resolved_lang = lang_code.strip().lower() if lang_code and lang_code.strip() else "auto"
+        resolved_instruct = instruct_text.strip() if instruct_text and instruct_text.strip() else None
 
-        gen_kwargs = {
+        gen_kwargs: Dict[str, Any] = {
             "text": text.strip(),
-            "ref_audio": ref_audio,
-            "stt_model": (
-                "mlx-community/whisper-large-v3-turbo-4bit" if auto_transcribe else None
-            ),
+            "lang_code": resolved_lang,
         }
 
-        # Handle mode priority:
-        # If instruct_text is provided, prioritize Instruct Mode (do not pass ref_text,
-        # otherwise mlx-audio bypasses instruct mode and runs standard zero-shot).
-        has_instruct = bool(instruct_text and instruct_text.strip())
-        if has_instruct:
-            gen_kwargs["instruct_text"] = instruct_text.strip()
+        ref_audio = None
+        if variant == "voice_design":
+            if not resolved_instruct:
+                raise ValueError(
+                    "Voice description instruction is required for Qwen3-TTS VoiceDesign models."
+                )
+            gen_kwargs["instruct"] = resolved_instruct
+
+        elif variant == "custom_voice":
+            gen_kwargs["voice"] = speaker.strip() if speaker and speaker.strip() else DEFAULT_QWEN3_SPEAKER
+            if resolved_instruct:
+                gen_kwargs["instruct"] = resolved_instruct
+
         else:
-            resolved_ref_text = (ref_text.strip() if ref_text and ref_text.strip() else None)
+            # Base voice cloning model
+            if not ref_audio_path:
+                raise ValueError(
+                    "Reference audio is required for Qwen3-TTS Base voice cloning. "
+                    "Please upload an audio file or select a preset voice from the 'voices/' directory."
+                )
+
+            ref_path = Path(ref_audio_path)
+            if not ref_path.exists():
+                raise FileNotFoundError(f"Reference audio not found at: {ref_path}")
+
+            resolved_ref_text = ref_text.strip() if ref_text and ref_text.strip() else None
             if not resolved_ref_text:
                 resolved_ref_text = self.get_transcript_for_voice(ref_path.name)
                 if resolved_ref_text:
                     logger.info(f"Using known transcript for {ref_path.name}")
+            if not resolved_ref_text and auto_transcribe:
+                resolved_ref_text = self._transcribe_reference_audio(ref_path)
+
             if resolved_ref_text:
                 gen_kwargs["ref_text"] = resolved_ref_text
+
+            from mlx_audio.utils import load_audio
+
+            target_sr = getattr(model, "sample_rate", SAMPLE_RATE)
+            ref_audio = load_audio(str(ref_path), sample_rate=target_sr)
+            gen_kwargs["ref_audio"] = ref_audio
 
         audio_segments = []
         last_result = None
@@ -197,7 +369,7 @@ class CosyVoiceEngine:
                 last_result = result
 
         if not audio_segments:
-            raise RuntimeError("Model did not generate any audio samples.")
+            raise RuntimeError("Qwen3-TTS model did not generate any audio samples.")
 
         combined_audio = (
             np.concatenate(audio_segments)
@@ -205,8 +377,20 @@ class CosyVoiceEngine:
             else audio_segments[0]
         )
 
+        output_sr = (
+            getattr(last_result, "sample_rate", None)
+            or getattr(model, "sample_rate", None)
+            or SAMPLE_RATE
+        )
+
+        resolved_speed = float(speed) if speed is not None else 1.0
+        if abs(resolved_speed - 1.0) > 1e-3:
+            combined_audio = adjust_output_speed(combined_audio, output_sr, resolved_speed)
 
         metrics = {
+            "model_id": self.model_id,
+            "variant": variant,
+            "speed": resolved_speed,
             "duration": getattr(last_result, "audio_duration", "00:00.000"),
             "processing_time": (
                 f"{last_result.processing_time_seconds:.2f}s"
@@ -218,16 +402,15 @@ class CosyVoiceEngine:
                 if last_result
                 else "N/A"
             ),
-            "sample_rate": SAMPLE_RATE,
+            "sample_rate": output_sr,
             "samples": len(combined_audio),
         }
 
-        # Explicitly release intermediate generation references and purge MLX Metal cache
         del audio_segments, last_result, ref_audio, gen_kwargs
         gc.collect()
         mx.clear_cache()
 
-        return (SAMPLE_RATE, combined_audio), metrics
+        return (output_sr, combined_audio), metrics
 
 
 def resolve_kokoro_lang_code(voice: str, explicit_lang: Optional[str] = None) -> str:
@@ -285,12 +468,7 @@ class KokoroEngine:
         speed: float = 1.0,
         lang_code: Optional[str] = None,
     ) -> Tuple[Tuple[int, np.ndarray], Dict[str, Any]]:
-        """
-        Synthesize speech using Kokoro-82M.
-
-        Returns:
-            ((sample_rate, audio_numpy_array), metrics_dict)
-        """
+        """Synthesize speech using Kokoro-82M."""
         if not text or not text.strip():
             raise ValueError("Input text cannot be empty.")
 
@@ -337,7 +515,6 @@ class KokoroEngine:
             "samples": len(combined_audio),
         }
 
-        # Explicitly release intermediate generation references and purge MLX Metal cache
         del audio_segments, last_result
         gc.collect()
         mx.clear_cache()
@@ -346,16 +523,16 @@ class KokoroEngine:
 
 
 class TTSEngineManager:
-    """Manages multiple TTS engines (CosyVoice3 and Kokoro) with lazy-loading."""
+    """Manages multiple TTS engines (Qwen3-TTS and Kokoro) with lazy-loading."""
 
     def __init__(
         self,
-        default_model: str = "cosy-voice",
-        cosy_model_id: str = COSYVOICE_MODEL_ID,
+        default_model: str = "qwen3-tts",
+        qwen3_model_id: str = QWEN3_TTS_MODEL_ID,
         kokoro_model_id: str = KOKORO_MODEL_ID,
     ):
         self.default_model = default_model
-        self.cosy_engine = CosyVoiceEngine(model_id=cosy_model_id)
+        self.qwen3_engine = Qwen3TTSEngine(model_id=qwen3_model_id)
         self.kokoro_engine = KokoroEngine(model_id=kokoro_model_id)
 
     def get_engine(self, model_name: Optional[str] = None):
@@ -363,5 +540,4 @@ class TTSEngineManager:
         target = model_name or self.default_model
         if is_kokoro_model(target):
             return self.kokoro_engine
-        return self.cosy_engine
-
+        return self.qwen3_engine
