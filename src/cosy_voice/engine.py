@@ -1,4 +1,4 @@
-"""Qwen3-TTS and Kokoro-82M inference engines for Apple Silicon MLX."""
+"""Qwen3-TTS, Kokoro-82M, and Chatterbox inference engines for Apple Silicon MLX."""
 
 import gc
 import io
@@ -15,6 +15,7 @@ import numpy as np
 
 # Ensure config is imported first to set cache directory environment variables
 from .config import (
+    CHATTERBOX_V3_MODEL_ID,
     DEFAULT_KOKORO_VOICE,
     DEFAULT_QWEN3_SPEAKER,
     KOKORO_MODEL_ID,
@@ -22,6 +23,8 @@ from .config import (
     SAMPLE_RATE,
     VOICES_DIR,
     WHISPER_MODEL_ID,
+    is_chatterbox_model,
+    is_chatterbox_turbo_model,
     is_kokoro_model,
     resolve_hf_cache_model_path,
     resolve_model_alias,
@@ -30,6 +33,44 @@ from .config import (
 logger = logging.getLogger(__name__)
 
 SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a", ".ogg"}
+
+
+def list_preset_voices() -> List[str]:
+    """Scan the voices/ directory and return all detected audio files."""
+    if not VOICES_DIR.exists():
+        return []
+    voices = [
+        f.name
+        for f in VOICES_DIR.iterdir()
+        if f.is_file() and f.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+    ]
+    voices.sort()
+    return voices
+
+
+def resolve_reference_audio_path(
+    preset_voice: Optional[str] = None,
+    uploaded_audio_path: Optional[str] = None,
+) -> Optional[Path]:
+    """Resolve reference audio path from either uploaded file or preset voice."""
+    if uploaded_audio_path and Path(uploaded_audio_path).is_file():
+        return Path(uploaded_audio_path)
+
+    if preset_voice:
+        preset_path = VOICES_DIR / preset_voice
+        if preset_path.is_file():
+            return preset_path
+
+    return None
+
+
+def format_duration_hms(seconds: float) -> str:
+    """Format seconds as HH:MM:SS.mmm."""
+    hours = int(seconds // 3600)
+    mins = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    ms = int((seconds % 1) * 1000)
+    return f"{hours:02d}:{mins:02d}:{secs:02d}.{ms:03d}"
 
 
 def infer_qwen3_variant(model_id: str) -> str:
@@ -103,6 +144,33 @@ def adjust_output_speed(audio: np.ndarray, sample_rate: int, speed: float = 1.0)
     return np.clip(np.asarray(stretched, dtype=np.float32), -1.0, 1.0)
 
 
+def _safe_mlx_memory_stats() -> Dict[str, int]:
+    """Read current MLX active/cache/peak memory in bytes when supported."""
+    stats: Dict[str, int] = {"active_bytes": 0, "cache_bytes": 0, "peak_bytes": 0}
+    for key, fn_name in (
+        ("active_bytes", "get_active_memory"),
+        ("cache_bytes", "get_cache_memory"),
+        ("peak_bytes", "get_peak_memory"),
+    ):
+        fn = getattr(mx, fn_name, None)
+        if callable(fn):
+            try:
+                stats[key] = int(fn())
+            except Exception:
+                pass
+    return stats
+
+
+def _unload_cached_model(engine: Any, label: str) -> bool:
+    """Thread-safely drop a cached _model reference on an engine if loaded."""
+    with engine._lock:
+        if engine._model is None:
+            return False
+        logger.info(f"Unloading {label} model: {engine.model_id}")
+        engine._model = None
+        return True
+
+
 class Qwen3TTSEngine:
     """Wrapper around MLX Qwen3-TTS models (Base voice cloning, CustomVoice, VoiceDesign)."""
 
@@ -114,6 +182,14 @@ class Qwen3TTSEngine:
     @property
     def is_loaded(self) -> bool:
         return self._model is not None
+
+    def unload_model(self) -> bool:
+        """Unload cached model weights from memory."""
+        unloaded = _unload_cached_model(self, "Qwen3-TTS")
+        if unloaded:
+            gc.collect()
+            mx.clear_cache()
+        return unloaded
 
     def load_model(self, model_id: Optional[str] = None):
         """Load and cache the Qwen3-TTS model, swapping if a different checkpoint is requested."""
@@ -246,15 +322,7 @@ class Qwen3TTSEngine:
 
     def list_preset_voices(self) -> List[str]:
         """Scan the voices/ directory and return all detected audio files."""
-        if not VOICES_DIR.exists():
-            return []
-        voices = [
-            f.name
-            for f in VOICES_DIR.iterdir()
-            if f.is_file() and f.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
-        ]
-        voices.sort()
-        return voices
+        return list_preset_voices()
 
     def resolve_reference_audio_path(
         self,
@@ -262,15 +330,10 @@ class Qwen3TTSEngine:
         uploaded_audio_path: Optional[str] = None,
     ) -> Optional[Path]:
         """Resolve reference audio path from either uploaded file or preset voice."""
-        if uploaded_audio_path and Path(uploaded_audio_path).is_file():
-            return Path(uploaded_audio_path)
-
-        if preset_voice:
-            preset_path = VOICES_DIR / preset_voice
-            if preset_path.is_file():
-                return preset_path
-
-        return None
+        return resolve_reference_audio_path(
+            preset_voice=preset_voice,
+            uploaded_audio_path=uploaded_audio_path,
+        )
 
     def _transcribe_reference_audio(self, ref_path: Path) -> Optional[str]:
         """Transcribe reference audio locally with MLX Whisper."""
@@ -447,6 +510,14 @@ class KokoroEngine:
     def is_loaded(self) -> bool:
         return self._model is not None
 
+    def unload_model(self) -> bool:
+        """Unload cached model weights from memory."""
+        unloaded = _unload_cached_model(self, "Kokoro")
+        if unloaded:
+            gc.collect()
+            mx.clear_cache()
+        return unloaded
+
     def load_model(self):
         """Load and cache the model."""
         if self._model is None:
@@ -522,22 +593,247 @@ class KokoroEngine:
         return (SAMPLE_RATE, combined_audio), metrics
 
 
+class ChatterboxEngine:
+    """Wrapper around MLX Chatterbox TTS models (Multilingual v3 and Turbo)."""
+
+    def __init__(self, model_id: str = CHATTERBOX_V3_MODEL_ID):
+        self.model_id = resolve_model_alias(model_id)
+        self._model = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def unload_model(self) -> bool:
+        """Unload cached model weights from memory."""
+        unloaded = _unload_cached_model(self, "Chatterbox")
+        if unloaded:
+            gc.collect()
+            mx.clear_cache()
+        return unloaded
+
+    def load_model(self, model_id: Optional[str] = None):
+        """Load and cache the Chatterbox model, swapping if a different checkpoint is requested."""
+        target = resolve_model_alias(model_id) if model_id and model_id.strip() else self.model_id
+        with self._lock:
+            if self._model is not None and self.model_id == target:
+                return self._model
+
+            if self._model is not None and self.model_id != target:
+                logger.info(f"Unloading previous Chatterbox model: {self.model_id}")
+                self._model = None
+                gc.collect()
+                mx.clear_cache()
+
+            self.model_id = target
+            logger.info(f"Loading Chatterbox model: {self.model_id}")
+            from mlx_audio.tts.utils import load_model as mlx_load_model
+
+            self._model = mlx_load_model(self.model_id)
+            logger.info("Chatterbox model loaded successfully.")
+            return self._model
+
+    def synthesize(
+        self,
+        text: str,
+        model_id: Optional[str] = None,
+        ref_audio_path: Optional[str] = None,
+        lang_code: str = "en",
+        cfg_weight: float = 0.5,
+        exaggeration: float = 0.5,
+        temperature: float = 0.8,
+        repetition_penalty: float = 1.2,
+        min_p: float = 0.05,
+        top_p: float = 0.95,
+        top_k: int = 1000,
+        max_tokens: int = 1000,
+        speed: float = 1.0,
+    ) -> Tuple[Tuple[int, np.ndarray], Dict[str, Any]]:
+        """Synthesize speech using Chatterbox Multilingual v3 or Chatterbox Turbo."""
+        if not text or not text.strip():
+            raise ValueError("Input text cannot be empty.")
+
+        model = self.load_model(model_id=model_id)
+        is_turbo = is_chatterbox_turbo_model(self.model_id) or (
+            model.__class__.__name__ == "ChatterboxTurboTTS"
+        )
+        variant = (
+            "turbo"
+            if is_turbo
+            else getattr(getattr(model, "config", None), "t3_model", None) or "v3"
+        )
+
+        ref_audio = None
+        target_sr = getattr(model, "sample_rate", SAMPLE_RATE)
+        if ref_audio_path:
+            ref_path = Path(ref_audio_path)
+            if not ref_path.exists():
+                raise FileNotFoundError(f"Reference audio not found at: {ref_path}")
+
+            from mlx_audio.utils import load_audio
+
+            ref_audio = load_audio(str(ref_path), sample_rate=target_sr)
+            if is_turbo and len(ref_audio) / target_sr <= 5.0:
+                raise ValueError(
+                    f"Chatterbox Turbo requires reference audio longer than 5 seconds "
+                    f"(got {len(ref_audio) / target_sr:.2f}s)."
+                )
+        elif getattr(model, "_conds", None) is None:
+            raise ValueError(
+                "Reference audio is required because this Chatterbox checkpoint has no default conditionals."
+            )
+
+        gen_kwargs: Dict[str, Any] = {
+            "text": text.strip(),
+            "temperature": float(temperature),
+            "repetition_penalty": float(repetition_penalty),
+            "top_p": float(top_p),
+        }
+
+        if is_turbo:
+            gen_kwargs["top_k"] = int(top_k)
+            gen_kwargs["max_tokens"] = int(max_tokens)
+            if ref_audio is not None:
+                gen_kwargs["ref_audio"] = ref_audio
+                gen_kwargs["sample_rate"] = target_sr
+        else:
+            resolved_lang = lang_code.strip().lower() if lang_code and lang_code.strip() else "en"
+            gen_kwargs["lang_code"] = resolved_lang
+            gen_kwargs["cfg_weight"] = float(cfg_weight)
+            gen_kwargs["exaggeration"] = float(exaggeration)
+            gen_kwargs["min_p"] = float(min_p)
+            gen_kwargs["max_new_tokens"] = int(max_tokens)
+            if ref_audio is not None:
+                gen_kwargs["audio_prompt"] = ref_audio
+                gen_kwargs["audio_prompt_sr"] = target_sr
+
+        audio_segments = []
+        last_result = None
+
+        with self._lock:
+            for result in model.generate(**gen_kwargs):
+                audio_np = np.array(result.audio, dtype=np.float32)
+                if audio_np.size > 0:
+                    audio_segments.append(audio_np)
+                last_result = result
+
+        if not audio_segments:
+            raise RuntimeError("Chatterbox model did not generate any audio samples.")
+
+        combined_audio = (
+            np.concatenate(audio_segments)
+            if len(audio_segments) > 1
+            else audio_segments[0]
+        )
+
+        output_sr = (
+            getattr(last_result, "sample_rate", None)
+            or getattr(model, "sample_rate", None)
+            or SAMPLE_RATE
+        )
+
+        resolved_speed = float(speed) if speed is not None else 1.0
+        if abs(resolved_speed - 1.0) > 1e-3:
+            combined_audio = adjust_output_speed(combined_audio, output_sr, resolved_speed)
+
+        total_duration = (
+            format_duration_hms(len(combined_audio) / output_sr)
+            if output_sr > 0
+            else getattr(last_result, "audio_duration", "00:00:00.000")
+        )
+
+        metrics = {
+            "model_id": self.model_id,
+            "variant": variant,
+            "speed": resolved_speed,
+            "duration": total_duration,
+            "processing_time": (
+                f"{last_result.processing_time_seconds:.2f}s"
+                if last_result
+                else "N/A"
+            ),
+            "real_time_factor": (
+                f"{last_result.real_time_factor:.2f}x"
+                if last_result
+                else "N/A"
+            ),
+            "sample_rate": output_sr,
+            "samples": len(combined_audio),
+        }
+
+        del audio_segments, last_result, ref_audio, gen_kwargs
+        gc.collect()
+        mx.clear_cache()
+
+        return (output_sr, combined_audio), metrics
+
+
 class TTSEngineManager:
-    """Manages multiple TTS engines (Qwen3-TTS and Kokoro) with lazy-loading."""
+    """Manages multiple TTS engines (Qwen3-TTS, Kokoro, and Chatterbox) with lazy-loading."""
 
     def __init__(
         self,
         default_model: str = "qwen3-tts",
         qwen3_model_id: str = QWEN3_TTS_MODEL_ID,
         kokoro_model_id: str = KOKORO_MODEL_ID,
+        chatterbox_model_id: str = CHATTERBOX_V3_MODEL_ID,
     ):
         self.default_model = default_model
         self.qwen3_engine = Qwen3TTSEngine(model_id=qwen3_model_id)
         self.kokoro_engine = KokoroEngine(model_id=kokoro_model_id)
+        self.chatterbox_engine = ChatterboxEngine(model_id=chatterbox_model_id)
 
     def get_engine(self, model_name: Optional[str] = None):
         """Retrieve the appropriate engine based on model name or alias."""
         target = model_name or self.default_model
         if is_kokoro_model(target):
             return self.kokoro_engine
+        if is_chatterbox_model(target):
+            return self.chatterbox_engine
         return self.qwen3_engine
+
+    def get_memory_status(self) -> Dict[str, Any]:
+        """Return currently loaded models and MLX memory usage stats."""
+        loaded_models = [
+            f"{name}: {eng.model_id}"
+            for name, eng in (
+                ("Qwen3-TTS", self.qwen3_engine),
+                ("Kokoro-82M", self.kokoro_engine),
+                ("Chatterbox", self.chatterbox_engine),
+            )
+            if eng.is_loaded
+        ]
+        return {
+            "loaded_models": loaded_models,
+            **_safe_mlx_memory_stats(),
+        }
+
+    def flush_memory(self) -> Dict[str, Any]:
+        """Unload all loaded models and clear MLX Metal buffer cache."""
+        before = _safe_mlx_memory_stats()
+        unloaded_models: List[str] = []
+
+        for name, eng in (
+            ("Qwen3-TTS", self.qwen3_engine),
+            ("Kokoro-82M", self.kokoro_engine),
+            ("Chatterbox", self.chatterbox_engine),
+        ):
+            if _unload_cached_model(eng, name):
+                unloaded_models.append(f"{name} ({eng.model_id})")
+
+        gc.collect()
+        mx.clear_cache()
+        reset_peak = getattr(mx, "reset_peak_memory", None)
+        if callable(reset_peak):
+            try:
+                reset_peak()
+            except Exception:
+                pass
+
+        after = _safe_mlx_memory_stats()
+        return {
+            "unloaded_models": unloaded_models,
+            "before": before,
+            "after": after,
+        }

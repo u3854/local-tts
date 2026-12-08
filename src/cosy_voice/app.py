@@ -1,4 +1,4 @@
-"""Gradio Web Application and API server for Qwen3-TTS and Kokoro-82M."""
+"""Gradio Web Application and API server for Qwen3-TTS, Kokoro-82M, and Chatterbox."""
 
 import io
 import logging
@@ -12,6 +12,8 @@ from pydantic import BaseModel
 
 from .config import (
     CACHE_DIR,
+    CHATTERBOX_LANGUAGES,
+    CHATTERBOX_MODEL_CHOICES,
     DEFAULT_KOKORO_VOICE,
     DEFAULT_QWEN3_SPEAKER,
     GRADIO_CACHE_DIR,
@@ -23,11 +25,19 @@ from .config import (
     clear_gradio_cache,
     format_bytes,
     get_dir_size,
+    is_chatterbox_model,
+    is_chatterbox_turbo_model,
     is_kokoro_model,
     is_qwen3_model,
     resolve_model_alias,
 )
-from .engine import Qwen3TTSEngine, TTSEngineManager, adjust_output_speed, infer_qwen3_variant
+from .engine import (
+    Qwen3TTSEngine,
+    TTSEngineManager,
+    adjust_output_speed,
+    infer_qwen3_variant,
+    resolve_reference_audio_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +48,14 @@ class OpenAISpeechRequest(BaseModel):
     voice: Optional[str] = None
     speed: Optional[float] = 1.0
     response_format: Optional[str] = "wav"
+    lang_code: Optional[str] = None
+    cfg_weight: Optional[float] = None
+    exaggeration: Optional[float] = None
+    temperature: Optional[float] = None
+    repetition_penalty: Optional[float] = None
+    min_p: Optional[float] = None
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
 
 
 def create_app(
@@ -56,6 +74,7 @@ def create_app(
 
     qwen3_engine = manager.qwen3_engine
     kokoro_engine = manager.kokoro_engine
+    chatterbox_engine = manager.chatterbox_engine
 
     def get_voice_choices():
         preset_voices = qwen3_engine.list_preset_voices()
@@ -65,7 +84,7 @@ def create_app(
 
     def refresh_voices():
         choices = get_voice_choices()
-        return gr.Dropdown(choices=choices, value=None, label="Preset Voice (from ./voices directory)")
+        return gr.Dropdown(choices=choices, value=None, label="Preset Reference Voice (from ./voices directory)")
 
     def on_voice_selected(selected_voice: Optional[str]):
         """Automatically load the transcript when a preset voice is selected."""
@@ -124,12 +143,47 @@ def create_app(
     def on_refresh_gradio_cache():
         return get_cache_status_text()
 
+    def get_memory_status_text(note: Optional[str] = None) -> str:
+        status = manager.get_memory_status()
+        loaded = status["loaded_models"]
+        loaded_str = ", ".join(f"`{m}`" for m in loaded) if loaded else "*None*"
+        active_str = format_bytes(status["active_bytes"])
+        cache_str = format_bytes(status["cache_bytes"])
+        text = (
+            f"**Loaded Models:** {loaded_str}\n\n"
+            f"**MLX Memory:** Active `{active_str}` | Cache `{cache_str}`"
+        )
+        if note:
+            text += f"\n\n{note}"
+        return text
+
+    def on_flush_memory():
+        res = manager.flush_memory()
+        unloaded = res["unloaded_models"]
+        before_total = res["before"]["active_bytes"] + res["before"]["cache_bytes"]
+        after_total = res["after"]["active_bytes"] + res["after"]["cache_bytes"]
+        freed_bytes = max(0, before_total - after_total)
+
+        if unloaded:
+            gr.Info(f"Unloaded {len(unloaded)} model(s) and flushed MLX memory cache.")
+            note = (
+                f"✅ *Unloaded: {', '.join(unloaded)}*"
+                + (f" ({format_bytes(freed_bytes)} MLX memory freed)" if freed_bytes > 0 else "")
+            )
+        else:
+            gr.Info("Flushed MLX memory cache (no models were loaded).")
+            note = "ℹ️ *MLX cache cleared (no models were loaded).*"
+        return get_memory_status_text(note)
+
+    def on_refresh_memory():
+        return get_memory_status_text()
+
     def format_duration_seconds(seconds: float) -> str:
         mins = int(seconds // 60)
         rem = seconds % 60
         return f"{mins:02d}:{rem:06.3f}"
 
-    def build_qwen3_audio_and_metrics(raw_audio_tuple, base_metrics: dict, speed: float):
+    def build_postprocessed_audio_and_metrics(raw_audio_tuple, base_metrics: dict, speed: float):
         sr, raw_np = raw_audio_tuple
         resolved_speed = float(speed) if speed is not None else 1.0
         processed_np = adjust_output_speed(raw_np, sr, resolved_speed)
@@ -152,14 +206,14 @@ def create_app(
         )
         return (sr, processed_np), metrics_md
 
-    def on_qwen3_speed_change(
-        qwen3_speed: float,
+    def on_postprocess_speed_change(
+        postprocess_speed: float,
         raw_audio_tuple,
         raw_metrics: Optional[dict],
     ):
         if raw_audio_tuple is None or not raw_metrics:
             return gr.update(), gr.update()
-        return build_qwen3_audio_and_metrics(raw_audio_tuple, raw_metrics, qwen3_speed)
+        return build_postprocessed_audio_and_metrics(raw_audio_tuple, raw_metrics, postprocess_speed)
 
     def generate_speech(
         model_choice: str,
@@ -173,10 +227,23 @@ def create_app(
         qwen3_speaker: str,
         qwen3_lang: str,
         qwen3_instruct: Optional[str],
-        qwen3_speed: float,
+        # Shared post-processing speed (Qwen3-TTS & Chatterbox)
+        postprocess_speed: float,
         # Kokoro inputs
         kokoro_voice: str,
         kokoro_speed: float,
+        # Chatterbox inputs
+        chatterbox_model_id: str,
+        chatterbox_preset_voice: Optional[str],
+        chatterbox_uploaded_audio: Optional[str],
+        chatterbox_lang: str,
+        chatterbox_cfg_weight: float,
+        chatterbox_exaggeration: float,
+        chatterbox_min_p: float,
+        chatterbox_top_k: int,
+        chatterbox_temperature: float,
+        chatterbox_rep_penalty: float,
+        chatterbox_top_p: float,
     ):
         if not text or not text.strip():
             raise gr.Error("Please enter some text to synthesize.")
@@ -197,11 +264,44 @@ def create_app(
                     f"**Real-time Factor:** {metrics['real_time_factor']}"
                 )
 
-                return audio_tuple, metrics_md, None, None
+                return audio_tuple, metrics_md, None, None, get_memory_status_text()
 
             except Exception as e:
                 logger.exception("Kokoro synthesis error")
                 raise gr.Error(f"Kokoro generation failed: {str(e)}")
+
+        elif "Chatterbox" in model_choice:
+            ref_path = resolve_reference_audio_path(
+                preset_voice=chatterbox_preset_voice,
+                uploaded_audio_path=chatterbox_uploaded_audio,
+            )
+            try:
+                raw_audio_tuple, base_metrics = chatterbox_engine.synthesize(
+                    text=text,
+                    model_id=chatterbox_model_id,
+                    ref_audio_path=str(ref_path) if ref_path else None,
+                    lang_code=chatterbox_lang or "en",
+                    cfg_weight=chatterbox_cfg_weight,
+                    exaggeration=chatterbox_exaggeration,
+                    temperature=chatterbox_temperature,
+                    repetition_penalty=chatterbox_rep_penalty,
+                    min_p=chatterbox_min_p,
+                    top_p=chatterbox_top_p,
+                    top_k=int(chatterbox_top_k),
+                    speed=1.0,
+                )
+
+                processed_tuple, metrics_md = build_postprocessed_audio_and_metrics(
+                    raw_audio_tuple,
+                    base_metrics,
+                    postprocess_speed,
+                )
+
+                return processed_tuple, metrics_md, raw_audio_tuple, base_metrics, get_memory_status_text()
+
+            except Exception as e:
+                logger.exception("Chatterbox synthesis error")
+                raise gr.Error(f"Chatterbox generation failed: {str(e)}")
 
         else:
             variant = infer_qwen3_variant(qwen3_model_id or qwen3_engine.model_id)
@@ -230,13 +330,13 @@ def create_app(
                     speed=1.0,
                 )
 
-                processed_tuple, metrics_md = build_qwen3_audio_and_metrics(
+                processed_tuple, metrics_md = build_postprocessed_audio_and_metrics(
                     raw_audio_tuple,
                     base_metrics,
-                    qwen3_speed,
+                    postprocess_speed,
                 )
 
-                return processed_tuple, metrics_md, raw_audio_tuple, base_metrics
+                return processed_tuple, metrics_md, raw_audio_tuple, base_metrics, get_memory_status_text()
 
             except Exception as e:
                 logger.exception("Qwen3-TTS synthesis error")
@@ -247,10 +347,17 @@ def create_app(
     .header-box { padding: 1.5rem; border-radius: 0.75rem; background: linear-gradient(135deg, rgba(59,130,246,0.1), rgba(147,51,234,0.1)); margin-bottom: 1.5rem; }
     """
 
-    initial_model_choice = "Kokoro (82M)" if is_kokoro_model(manager.default_model) else "Qwen3-TTS"
-    initial_qwen_variant = infer_qwen3_variant(qwen3_engine.model_id)
+    if is_kokoro_model(manager.default_model):
+        initial_model_choice = "Kokoro (82M)"
+    elif is_chatterbox_model(manager.default_model):
+        initial_model_choice = "Chatterbox (v3 / Turbo)"
+    else:
+        initial_model_choice = "Qwen3-TTS"
 
-    with gr.Blocks(title="MLX TTS Local Server - Qwen3-TTS & Kokoro", css=custom_css) as demo:
+    initial_qwen_variant = infer_qwen3_variant(qwen3_engine.model_id)
+    initial_chatterbox_is_turbo = is_chatterbox_turbo_model(chatterbox_engine.model_id)
+
+    with gr.Blocks(title="MLX TTS Local Server - Qwen3-TTS, Kokoro & Chatterbox", css=custom_css) as demo:
         raw_audio_state = gr.State(None)
         raw_metrics_state = gr.State(None)
 
@@ -258,7 +365,7 @@ def create_app(
             gr.Markdown(
                 """
                 # 🎙️ MLX Local TTS Server
-                **Apple Silicon MLX Acceleration** • Dual Model Support: **Qwen3-TTS (0.6B / 1.7B)** & **Kokoro-82M (bf16)**
+                **Apple Silicon MLX Acceleration** • **Qwen3-TTS (0.6B / 1.7B)** • **Kokoro-82M (bf16)** • **Chatterbox (v3 / Turbo)**
                 *All model weights, uploads, and temporary files are cached strictly in `./.cache`.*
                 """
             )
@@ -266,7 +373,7 @@ def create_app(
         with gr.Row():
             with gr.Column(scale=3):
                 model_selector = gr.Radio(
-                    choices=["Qwen3-TTS", "Kokoro (82M)"],
+                    choices=["Qwen3-TTS", "Kokoro (82M)", "Chatterbox (v3 / Turbo)"],
                     value=initial_model_choice,
                     label="🧠 Select TTS Architecture",
                     interactive=True,
@@ -386,6 +493,112 @@ def create_app(
                         "- **Speed:** Set to **1.1x - 1.15x** to break the slower, formal reading cadence."
                     )
 
+                # Controls specific to Chatterbox (Multilingual v3 & Turbo)
+                with gr.Group(visible=(initial_model_choice == "Chatterbox (v3 / Turbo)")) as chatterbox_controls_group:
+                    gr.Markdown("### 💬 Chatterbox Controls (v3 & Turbo)")
+
+                    chatterbox_choices = list(CHATTERBOX_MODEL_CHOICES)
+                    if not any(val == chatterbox_engine.model_id for _, val in chatterbox_choices):
+                        chatterbox_choices.insert(0, (chatterbox_engine.model_id, chatterbox_engine.model_id))
+
+                    chatterbox_model_dropdown = gr.Dropdown(
+                        choices=chatterbox_choices,
+                        value=chatterbox_engine.model_id,
+                        label="Chatterbox Checkpoint (Multilingual v3 or Turbo)",
+                        interactive=True,
+                        allow_custom_value=True,
+                    )
+
+                    chatterbox_preset_voice_dropdown = gr.Dropdown(
+                        choices=initial_choices,
+                        value=None,
+                        label="Preset Reference Voice (from ./voices directory)",
+                        interactive=True,
+                    )
+                    with gr.Row():
+                        chatterbox_refresh_btn = gr.Button("🔄 Refresh voices/ folder", size="sm")
+
+                    chatterbox_audio_upload = gr.Audio(
+                        label="Or Upload Reference Audio (Optional if checkpoint has defaults; >5s required for Turbo)",
+                        type="filepath",
+                        sources=["upload", "microphone"],
+                    )
+
+                    with gr.Group(visible=(not initial_chatterbox_is_turbo)) as chatterbox_v3_group:
+                        chatterbox_lang_dropdown = gr.Dropdown(
+                            choices=CHATTERBOX_LANGUAGES,
+                            value="en",
+                            label="Language (Multilingual v3)",
+                            interactive=True,
+                            allow_custom_value=True,
+                        )
+                        with gr.Row():
+                            chatterbox_cfg_slider = gr.Slider(
+                                minimum=0.0,
+                                maximum=2.0,
+                                value=0.5,
+                                step=0.05,
+                                label="CFG Weight (Guidance)",
+                                interactive=True,
+                            )
+                            chatterbox_exaggeration_slider = gr.Slider(
+                                minimum=0.0,
+                                maximum=2.0,
+                                value=0.5,
+                                step=0.05,
+                                label="Exaggeration (Emotion)",
+                                interactive=True,
+                            )
+                        chatterbox_min_p_slider = gr.Slider(
+                            minimum=0.0,
+                            maximum=0.5,
+                            value=0.05,
+                            step=0.01,
+                            label="Min-P",
+                            interactive=True,
+                        )
+
+                    with gr.Group(visible=initial_chatterbox_is_turbo) as chatterbox_turbo_group:
+                        chatterbox_top_k_slider = gr.Slider(
+                            minimum=1,
+                            maximum=2000,
+                            value=1000,
+                            step=10,
+                            label="Top-K (Turbo)",
+                            interactive=True,
+                        )
+                        gr.Markdown(
+                            "⚡ **Turbo notes:** English-only low-latency model supporting tags like `[laugh]`, `[cough]`, `[sigh]`, and `[chuckle]`. "
+                            "Reference audio must be longer than 5 seconds. (`cfg_weight`, `exaggeration`, and `min_p` are not supported in Turbo.)"
+                        )
+
+                    with gr.Accordion("🎛️ Sampling Parameters (v3 & Turbo)", open=True):
+                        with gr.Row():
+                            chatterbox_temperature_slider = gr.Slider(
+                                minimum=0.05,
+                                maximum=1.5,
+                                value=0.8,
+                                step=0.05,
+                                label="Temperature",
+                                interactive=True,
+                            )
+                            chatterbox_rep_penalty_slider = gr.Slider(
+                                minimum=1.0,
+                                maximum=2.5,
+                                value=1.2,
+                                step=0.05,
+                                label="Repetition Penalty",
+                                interactive=True,
+                            )
+                            chatterbox_top_p_slider = gr.Slider(
+                                minimum=0.1,
+                                maximum=1.0,
+                                value=0.95,
+                                step=0.05,
+                                label="Top-P",
+                                interactive=True,
+                            )
+
             with gr.Column(scale=2):
                 generate_btn = gr.Button("⚡ Generate Speech", variant="primary", size="lg")
                 gr.Markdown("### 🔊 Generated Audio")
@@ -399,14 +612,14 @@ def create_app(
                     value="*Ready to generate audio.*",
                     label="Performance Metrics",
                 )
-                qwen3_speed_slider = gr.Slider(
+                postprocess_speed_slider = gr.Slider(
                     minimum=0.75,
                     maximum=1.5,
                     value=1.0,
                     step=0.05,
                     label="Output Speed Post-Processing (re-processes existing output immediately)",
                     interactive=True,
-                    visible=(initial_model_choice == "Qwen3-TTS"),
+                    visible=(initial_model_choice != "Kokoro (82M)"),
                 )
 
                 with gr.Accordion("ℹ️ Server & Cache Information", open=True):
@@ -415,6 +628,7 @@ def create_app(
                         - **Supported Models:**
                           - `Qwen3-TTS`: `{qwen3_engine.model_id}`
                           - `Kokoro-82M`: `{kokoro_engine.model_id}`
+                          - `Chatterbox`: `{chatterbox_engine.model_id}`
                         - **Default Model:** `{manager.default_model}`
                         - **Local Cache:** `{CACHE_DIR}`
                         - **Voices Directory:** `{VOICES_DIR}`
@@ -423,6 +637,11 @@ def create_app(
                         """
                     )
                     gr.Markdown("---")
+                    memory_status_md = gr.Markdown(value=get_memory_status_text())
+                    with gr.Row():
+                        flush_memory_btn = gr.Button("🧹 Flush Model Memory", size="sm", variant="secondary")
+                        refresh_memory_btn = gr.Button("🔄 Refresh Memory", size="sm", variant="secondary")
+                    gr.Markdown("---")
                     cache_status_md = gr.Markdown(value=get_cache_status_text())
                     with gr.Row():
                         clear_cache_btn = gr.Button("🗑️ Clear Gradio Cache", size="sm", variant="secondary")
@@ -430,10 +649,13 @@ def create_app(
 
         def on_model_toggle(selected_model: str):
             is_qwen = "Qwen3" in selected_model
+            is_kokoro = "Kokoro" in selected_model
+            is_chatterbox = "Chatterbox" in selected_model
             return (
                 gr.update(visible=is_qwen),
-                gr.update(visible=not is_qwen),
-                gr.update(visible=is_qwen),
+                gr.update(visible=is_kokoro),
+                gr.update(visible=is_chatterbox),
+                gr.update(visible=(is_qwen or is_chatterbox)),
             )
 
         def on_qwen3_checkpoint_change(model_id: str):
@@ -444,10 +666,22 @@ def create_app(
                 gr.update(visible=(variant != "base")),
             )
 
+        def on_chatterbox_checkpoint_change(model_id: str):
+            is_turbo = is_chatterbox_turbo_model(model_id or chatterbox_engine.model_id)
+            return (
+                gr.update(visible=(not is_turbo)),
+                gr.update(visible=is_turbo),
+            )
+
         model_selector.change(
             fn=on_model_toggle,
             inputs=model_selector,
-            outputs=[qwen3_controls_group, kokoro_controls_group, qwen3_speed_slider],
+            outputs=[
+                qwen3_controls_group,
+                kokoro_controls_group,
+                chatterbox_controls_group,
+                postprocess_speed_slider,
+            ],
         )
 
         qwen3_model_dropdown.change(
@@ -456,7 +690,14 @@ def create_app(
             outputs=[qwen3_base_group, qwen3_speaker_group, qwen3_instruct_input],
         )
 
+        chatterbox_model_dropdown.change(
+            fn=on_chatterbox_checkpoint_change,
+            inputs=chatterbox_model_dropdown,
+            outputs=[chatterbox_v3_group, chatterbox_turbo_group],
+        )
+
         refresh_btn.click(fn=refresh_voices, outputs=preset_voice_dropdown)
+        chatterbox_refresh_btn.click(fn=refresh_voices, outputs=chatterbox_preset_voice_dropdown)
         preset_voice_dropdown.change(
             fn=on_voice_selected,
             inputs=preset_voice_dropdown,
@@ -474,6 +715,15 @@ def create_app(
             outputs=[preset_voice_dropdown, ref_text_input, save_voice_name_input],
         )
 
+        flush_memory_btn.click(
+            fn=on_flush_memory,
+            outputs=memory_status_md,
+        )
+        refresh_memory_btn.click(
+            fn=on_refresh_memory,
+            outputs=memory_status_md,
+        )
+
         clear_cache_btn.click(
             fn=on_clear_gradio_cache,
             outputs=cache_status_md,
@@ -483,9 +733,9 @@ def create_app(
             outputs=cache_status_md,
         )
 
-        qwen3_speed_slider.change(
-            fn=on_qwen3_speed_change,
-            inputs=[qwen3_speed_slider, raw_audio_state, raw_metrics_state],
+        postprocess_speed_slider.change(
+            fn=on_postprocess_speed_change,
+            inputs=[postprocess_speed_slider, raw_audio_state, raw_metrics_state],
             outputs=[audio_output, metrics_output],
         )
 
@@ -502,11 +752,28 @@ def create_app(
                 qwen3_speaker_dropdown,
                 qwen3_lang_dropdown,
                 qwen3_instruct_input,
-                qwen3_speed_slider,
+                postprocess_speed_slider,
                 kokoro_voice_dropdown,
                 kokoro_speed_slider,
+                chatterbox_model_dropdown,
+                chatterbox_preset_voice_dropdown,
+                chatterbox_audio_upload,
+                chatterbox_lang_dropdown,
+                chatterbox_cfg_slider,
+                chatterbox_exaggeration_slider,
+                chatterbox_min_p_slider,
+                chatterbox_top_k_slider,
+                chatterbox_temperature_slider,
+                chatterbox_rep_penalty_slider,
+                chatterbox_top_p_slider,
             ],
-            outputs=[audio_output, metrics_output, raw_audio_state, raw_metrics_state],
+            outputs=[
+                audio_output,
+                metrics_output,
+                raw_audio_state,
+                raw_metrics_state,
+                memory_status_md,
+            ],
         )
 
     # Attach FastAPI endpoints onto demo.app for OpenAI compatibility and health check
@@ -525,6 +792,10 @@ def create_app(
                 "kokoro": {
                     "id": kokoro_engine.model_id,
                     "loaded": kokoro_engine.is_loaded,
+                },
+                "chatterbox": {
+                    "id": chatterbox_engine.model_id,
+                    "loaded": chatterbox_engine.is_loaded,
                 },
             },
             "preset_voices": qwen3_engine.list_preset_voices(),
@@ -545,10 +816,25 @@ def create_app(
             "errors": errors,
         }
 
+    @fastapi_app.post("/v1/memory/flush")
+    async def flush_memory_endpoint():
+        res = manager.flush_memory()
+        before_total = res["before"]["active_bytes"] + res["before"]["cache_bytes"]
+        after_total = res["after"]["active_bytes"] + res["after"]["cache_bytes"]
+        freed_bytes = max(0, before_total - after_total)
+        return {
+            "status": "success",
+            "unloaded_models": res["unloaded_models"],
+            "freed_bytes": freed_bytes,
+            "freed_readable": format_bytes(freed_bytes),
+            "memory": res,
+        }
+
     @fastapi_app.post("/v1/audio/speech")
     async def openai_speech(req: OpenAISpeechRequest):
         target_model = req.model or manager.default_model
         is_kokoro = is_kokoro_model(target_model)
+        is_chatterbox = is_chatterbox_model(target_model)
 
         try:
             if is_kokoro:
@@ -558,6 +844,37 @@ def create_app(
                     text=req.input,
                     voice=voice,
                     speed=speed,
+                )
+            elif is_chatterbox:
+                checkpoint_id = (
+                    resolve_model_alias(req.model)
+                    if req.model and is_chatterbox_model(req.model)
+                    else chatterbox_engine.model_id
+                )
+                ref_path = None
+                if req.voice:
+                    ref_path = resolve_reference_audio_path(preset_voice=req.voice)
+                    if not ref_path:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Preset reference voice '{req.voice}' was not found in 'voices/'.",
+                        )
+
+                (sample_rate, audio_np), _ = chatterbox_engine.synthesize(
+                    text=req.input,
+                    model_id=checkpoint_id,
+                    ref_audio_path=str(ref_path) if ref_path else None,
+                    lang_code=req.lang_code or "en",
+                    cfg_weight=req.cfg_weight if req.cfg_weight is not None else 0.5,
+                    exaggeration=req.exaggeration if req.exaggeration is not None else 0.5,
+                    temperature=req.temperature if req.temperature is not None else 0.8,
+                    repetition_penalty=(
+                        req.repetition_penalty if req.repetition_penalty is not None else 1.2
+                    ),
+                    min_p=req.min_p if req.min_p is not None else 0.05,
+                    top_p=req.top_p if req.top_p is not None else 0.95,
+                    top_k=req.top_k if req.top_k is not None else 1000,
+                    speed=req.speed if req.speed is not None else 1.0,
                 )
             else:
                 checkpoint_id = (

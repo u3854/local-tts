@@ -1,4 +1,4 @@
-"""Command line interface for launching the MLX TTS server (Qwen3-TTS & Kokoro)."""
+"""Command line interface for launching the MLX TTS server (Qwen3-TTS, Kokoro & Chatterbox)."""
 
 import argparse
 import logging
@@ -7,6 +7,7 @@ import sys
 from .config import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    is_chatterbox_model,
     is_kokoro_model,
     resolve_model_alias,
 )
@@ -21,7 +22,7 @@ logger = logging.getLogger("cosy_voice")
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Launch MLX Local TTS Server (Qwen3-TTS & Kokoro-82M)",
+        description="Launch MLX Local TTS Server (Qwen3-TTS, Kokoro-82M & Chatterbox)",
     )
     parser.add_argument(
         "--host",
@@ -39,7 +40,10 @@ def parse_args():
         "--model",
         type=str,
         default="qwen3-tts",
-        help="Initial model: 'qwen3-tts', 'kokoro', or a Hugging Face repo ID (default: qwen3-tts)",
+        help=(
+            "Initial model: 'qwen3-tts', 'kokoro', 'chatterbox' (v3), "
+            "'chatterbox-turbo', or a Hugging Face repo ID (default: qwen3-tts)"
+        ),
     )
     parser.add_argument(
         "--listen",
@@ -71,6 +75,11 @@ def main():
         manager = TTSEngineManager(
             default_model=args.model,
             kokoro_model_id=resolved_model_id,
+        )
+    elif is_chatterbox_model(args.model):
+        manager = TTSEngineManager(
+            default_model=args.model,
+            chatterbox_model_id=resolved_model_id,
         )
     else:
         manager = TTSEngineManager(

@@ -21,3 +21,6 @@ wheels/
 # Voices directory (ignore all voice audio and transcript metadata, preserve directory)
 voices/*
 !voices/.gitkeep
+
+# Mac-specific files
+.DS_Store

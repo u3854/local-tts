@@ -27,6 +27,9 @@ for directory in [
 os.environ["HF_HOME"] = str(HF_CACHE_DIR)
 os.environ["TRANSFORMERS_CACHE"] = str(HF_CACHE_DIR / "transformers")
 os.environ["HF_HUB_CACHE"] = str(HF_CACHE_DIR / "hub")
+os.environ["HUGGINGFACE_HUB_CACHE"] = str(HF_CACHE_DIR / "hub")
+os.environ["HF_ASSETS_CACHE"] = str(HF_CACHE_DIR / "assets")
+os.environ["HF_XET_CACHE"] = str(HF_CACHE_DIR / "xet")
 os.environ["TORCH_HOME"] = str(TORCH_CACHE_DIR)
 os.environ["GRADIO_TEMP_DIR"] = str(GRADIO_CACHE_DIR)
 
@@ -55,6 +58,8 @@ ensure_unidic_mecab()
 # Default server and model configurations
 QWEN3_TTS_MODEL_ID = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
 KOKORO_MODEL_ID = "mlx-community/Kokoro-82M-bf16"
+CHATTERBOX_V3_MODEL_ID = "mlx-community/chatterbox-multilingual-v3"
+CHATTERBOX_TURBO_MODEL_ID = "mlx-community/chatterbox-turbo-fp16"
 WHISPER_MODEL_ID = "/Users/ushnaksaha/.cache/huggingface/hub/models--mlx-community--whisper-small-mlx"
 DEFAULT_MODEL_ID = QWEN3_TTS_MODEL_ID
 DEFAULT_KOKORO_VOICE = "af_heart"
@@ -71,7 +76,46 @@ SUPPORTED_MODELS = {
     "qwen": QWEN3_TTS_MODEL_ID,
     "kokoro": KOKORO_MODEL_ID,
     "kokoro-82m": KOKORO_MODEL_ID,
+    "chatterbox": CHATTERBOX_V3_MODEL_ID,
+    "chatterbox-v3": CHATTERBOX_V3_MODEL_ID,
+    "chatterbox_v3": CHATTERBOX_V3_MODEL_ID,
+    "chatterbox-multilingual-v3": CHATTERBOX_V3_MODEL_ID,
+    "chatterbox-turbo": CHATTERBOX_TURBO_MODEL_ID,
+    "chatterbox_turbo": CHATTERBOX_TURBO_MODEL_ID,
 }
+
+CHATTERBOX_MODEL_CHOICES = [
+    ("🌍 Multilingual v3 (0.5B) — 23 Languages + CFG & Emotion", "mlx-community/chatterbox-multilingual-v3"),
+    ("⚡ Turbo (fp16) — Fast English + [laugh]/[cough] Tags", "mlx-community/chatterbox-turbo-fp16"),
+    ("⚡ Turbo (8-bit) — Quantized Fast English", "mlx-community/chatterbox-turbo-8bit"),
+    ("⚡ Turbo (4-bit) — Lightweight Fast English", "mlx-community/chatterbox-turbo-4bit"),
+]
+
+CHATTERBOX_LANGUAGES = [
+    ("English (en)", "en"),
+    ("Arabic (ar)", "ar"),
+    ("Chinese (zh)", "zh"),
+    ("Danish (da)", "da"),
+    ("Dutch (nl)", "nl"),
+    ("Finnish (fi)", "fi"),
+    ("French (fr)", "fr"),
+    ("German (de)", "de"),
+    ("Greek (el)", "el"),
+    ("Hebrew (he)", "he"),
+    ("Hindi (hi)", "hi"),
+    ("Italian (it)", "it"),
+    ("Japanese (ja)", "ja"),
+    ("Korean (ko)", "ko"),
+    ("Malay (ms)", "ms"),
+    ("Norwegian (no)", "no"),
+    ("Polish (pl)", "pl"),
+    ("Portuguese (pt)", "pt"),
+    ("Russian (ru)", "ru"),
+    ("Spanish (es)", "es"),
+    ("Swahili (sw)", "sw"),
+    ("Swedish (sv)", "sv"),
+    ("Turkish (tr)", "tr"),
+]
 
 QWEN3_TTS_MODEL_CHOICES = [
     ("🎙️ Base 1.7B (bf16) — Best Voice Cloning", "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"),
@@ -184,7 +228,10 @@ KOKORO_VOICE_CHOICES = [
 def resolve_model_alias(name_or_id: str) -> str:
     """Resolve a friendly alias or UI label to its HuggingFace model ID."""
     cleaned = name_or_id.strip()
-    label_map = {label: model_id for label, model_id in QWEN3_TTS_MODEL_CHOICES}
+    label_map = {
+        label: model_id
+        for label, model_id in (*QWEN3_TTS_MODEL_CHOICES, *CHATTERBOX_MODEL_CHOICES)
+    }
     if cleaned in label_map:
         return label_map[cleaned]
     key = cleaned.lower()
@@ -201,6 +248,18 @@ def is_qwen3_model(name_or_id: str) -> bool:
     """Check if the given model name or ID refers to a Qwen3-TTS model."""
     normalized = name_or_id.strip().lower()
     return "qwen" in normalized
+
+
+def is_chatterbox_model(name_or_id: str) -> bool:
+    """Check if the given model name or ID refers to a Chatterbox model."""
+    normalized = name_or_id.strip().lower()
+    return "chatterbox" in normalized
+
+
+def is_chatterbox_turbo_model(name_or_id: str) -> bool:
+    """Check if the given model name or ID refers to a Chatterbox Turbo model."""
+    normalized = name_or_id.strip().lower()
+    return "chatterbox" in normalized and "turbo" in normalized
 
 
 def resolve_hf_cache_model_path(model_path_or_id: str) -> str:
