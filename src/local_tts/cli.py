@@ -17,7 +17,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("cosy_voice")
+logger = logging.getLogger("local_tts")
 
 
 def parse_args():

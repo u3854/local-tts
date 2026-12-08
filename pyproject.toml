@@ -1,7 +1,7 @@
 [project]
-name = "cosy-voice"
+name = "local-tts"
 version = "0.1.0"
-description = "Self-contained local server for Qwen3-TTS, Fun-CosyVoice3-0.5B, and Kokoro-82M on Apple Silicon MLX"
+description = "Self-contained local TTS server for Qwen3-TTS, Kokoro-82M, and Chatterbox (v3 & Turbo) on Apple Silicon MLX"
 readme = "README.md"
 authors = [
     { name = "SahaUshnak", email = "ushnaks@cogneus.ai" }
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.scripts]
-cosy-voice = "cosy_voice:main"
+local-tts = "local_tts:main"
 
 [build-system]
 requires = ["uv_build>=0.12.22,<0.13.0"]

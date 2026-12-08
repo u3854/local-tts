@@ -1,4 +1,4 @@
-"""MLX Local TTS Server package (Qwen3-TTS, Kokoro-82M & Chatterbox)."""
+"""Local TTS Server package (Qwen3-TTS, Kokoro-82M & Chatterbox)."""
 
 # Import config first so local ./.cache environment variables are set before
 # gradio, mlx_audio, or huggingface_hub freeze cache paths at import time.

@@ -1,116 +1,82 @@
-# MLX Local TTS Server (CosyVoice 3 & Kokoro-82M)
+# Local TTS Server
 
-A self-contained local Text-to-Speech (TTS) server accelerated by Apple Silicon MLX, supporting both:
-- **Fun-CosyVoice3 (0.5B)**: [`mlx-community/Fun-CosyVoice3-0.5B-2512-fp16`](https://huggingface.co/mlx-community/Fun-CosyVoice3-0.5B-2512-fp16) — Zero-shot voice cloning and cross-lingual TTS conditioned on reference audio.
-- **Kokoro-82M (bf16)**: [`mlx-community/Kokoro-82M-bf16`](https://huggingface.co/mlx-community/Kokoro-82M-bf16) — Ultra-lightweight (~82M parameters, ~160 MB), high-speed synthesis with built-in voice styles (no reference audio required).
+A self-contained local Text-to-Speech (TTS) web UI and OpenAI-compatible API server powered by Apple Silicon MLX (`mlx-audio`), supporting three model families:
+
+- **Qwen3-TTS (0.6B / 1.7B)**: Voice cloning (`Base`), preset speakers + emotion (`CustomVoice`), and prompt-described voices (`VoiceDesign`), with optional local Whisper (`mlx-community/whisper-small-mlx`) auto-transcription.
+- **Kokoro-82M (`bf16`)**: Lightweight (~82M parameters), ultra-fast synthesis with built-in voice styles and voice blending (no reference audio required).
+- **Chatterbox (Multilingual v3 & Turbo)**:
+  - **Multilingual v3 (`mlx-community/chatterbox-multilingual-v3`)**: 23 languages, zero-shot voice cloning without transcripts, and fine-grained `cfg_weight`, `exaggeration`, and sampling controls.
+  - **Turbo (`mlx-community/chatterbox-turbo-fp16` / `8bit` / `4bit`)**: Low-latency English synthesis with paralinguistic tags (`[laugh]`, `[cough]`, `[sigh]`, `[chuckle]`).
 
 ---
 
 ## Features
-- **Apple Silicon Acceleration**: Real-time generation powered natively by Apple's MLX framework.
-- **Dual Architecture Selection**: Switch effortlessly between CosyVoice 3 and Kokoro-82M in the Web UI or via the OpenAI-compatible API.
-- **Strict Local Cache (`./.cache`)**: All downloaded model weights, tokenizers, torch files, and temporary Gradio audio files are strictly isolated inside the repository's `.cache/` folder without touching `~/.cache` or `/tmp`.
-- **Local Network Accessible**: Serves on `0.0.0.0:7860` so any device on your local network (LAN) can connect via web browser or API.
-- **Gradio Web Interface**: Interactive UI with dynamic controls, live playback, download, speed control, instruction styling, and performance metrics.
-- **OpenAI Compatible Endpoint**: Standard `POST /v1/audio/speech` endpoint accepting `"model": "cosy-voice"` or `"model": "kokoro"`.
-- **Preset Voice Management**:
-  - **CosyVoice 3**: Drop reference clips (`.wav`, `.mp3`, `.flac`, `.m4a`) into `./voices/` with optional transcripts.
-  - **Kokoro-82M**: Select from dozens of pre-packaged voices across accents and languages (`af_heart`, `am_adam`, `bf_emma`, `bm_george`, etc.).
+- **Apple Silicon Acceleration**: Native MLX inference via `mlx-audio`.
+- **Multi-Architecture UI & API**: Switch between Qwen3-TTS, Kokoro-82M, and Chatterbox (v3 / Turbo) in the Gradio interface or per request via `POST /v1/audio/speech`.
+- **Strict Local Cache (`./.cache`)**: Model weights, tokenizers, uploads, and Gradio temporary files stay inside the repository's `.cache/` directory instead of polluting `~/.cache` or `/tmp`.
+- **Memory & Cache Controls**: Unload cached models and clear MLX Metal buffers (`🧹 Flush Model Memory` / `POST /v1/memory/flush`) and clear temporary Gradio files (`🗑️ Clear Gradio Cache` / `POST /v1/cache/gradio/clear`).
+- **OpenAI-Compatible Speech API**: `POST /v1/audio/speech` supporting `wav`, `flac`, and `ogg` outputs.
+- **Preset Voice Management**: Drop reference clips (`.wav`, `.mp3`, `.flac`, `.m4a`, `.ogg`) into `./voices/` (with optional transcripts in `voices/samples.json` or companion `.txt` files for Qwen3-TTS Base).
 
 ---
 
 ## Quick Start
 
-### 1. Launch the Server
+### 1. Install & Launch
 ```bash
-# Start server (defaults to CosyVoice)
-uv run cosy-voice
+# Start server (defaults to Qwen3-TTS)
+uv run local-tts
 
-# Or launch with Kokoro as the primary model
-uv run cosy-voice --model kokoro
+# Or start with Kokoro or Chatterbox as the default model
+uv run local-tts --model kokoro
+uv run local-tts --model chatterbox
+uv run local-tts --model chatterbox-turbo
 ```
 
-By default, the server runs locally on `http://127.0.0.1:7860`. You can access it via browser or forward it through SSH:
+By default, the server listens on `http://127.0.0.1:7860`. Access it locally or forward over SSH:
 - Local: `http://localhost:7860`
 - SSH tunnel: `ssh -L 7860:localhost:7860 user@remote-machine`
 
 ### 2. Command Line Options
 ```bash
-# Listen on all network interfaces (for local network / LAN access)
-uv run cosy-voice --listen
+# Listen on all network interfaces (for LAN access)
+uv run local-tts --listen
 
-# Start with Kokoro-82M as default
-uv run cosy-voice --model kokoro
-
-# Preload model weights into memory at startup
-uv run cosy-voice --model kokoro --preload
+# Preload the default model weights at startup
+uv run local-tts --model chatterbox --preload
 
 # Custom host and port
-uv run cosy-voice --host 0.0.0.0 --port 7860
+uv run local-tts --host 0.0.0.0 --port 7860
 
 # Generate a public Gradio share link
-uv run cosy-voice --share
+uv run local-tts --share
 ```
 
 ---
 
-## Model Comparison
+## Model Overview
 
-| Feature | Fun-CosyVoice3 (0.5B) | Kokoro-82M (bf16) |
-| :--- | :--- | :--- |
-| **Model Size** | ~500M parameters (~1.2 GB) | ~82M parameters (~160 MB) |
-| **Speed** | Fast | Ultra-fast / near-instantaneous |
-| **Voice Mechanism** | **Zero-shot cloning**: Requires a reference audio clip (`.wav`/`.mp3`) | **Preset styles**: Uses built-in voice styles (`af_heart`, `am_adam`, etc.) |
-| **Reference Audio** | Required (upload or `./voices/`) | **Not required** |
-| **Controls** | Natural language style/instruct prompt, transcripts | Speed slider (0.5x – 2.0x), voice blending |
+| Model Family | Checkpoints / Aliases | Reference Audio | Key Controls |
+| :--- | :--- | :--- | :--- |
+| **Qwen3-TTS** | `qwen3-tts` (Base 1.7B/0.6B, CustomVoice, VoiceDesign) | Required for Base; optional transcript / Whisper auto-transcribe | Language, speaker, style/design instruction, post-process speed |
+| **Kokoro-82M** | `kokoro` (`mlx-community/Kokoro-82M-bf16`) | Not required | Built-in voices, comma voice blending (`af_bella,af_sky`), speed (`0.5x–2.0x`) |
+| **Chatterbox v3** | `chatterbox` / `chatterbox-v3` (`mlx-community/chatterbox-multilingual-v3`) | Optional if checkpoint has defaults (no transcript needed) | 23 languages, `cfg_weight`, `exaggeration`, `min_p`, `temperature`, `repetition_penalty`, `top_p`, post-process speed |
+| **Chatterbox Turbo** | `chatterbox-turbo` (`fp16` / `8bit` / `4bit`) | Optional if checkpoint has defaults (`>5s` required when cloning) | English + tags (`[laugh]`, `[cough]`, `[sigh]`, `[chuckle]`), `top_k`, `temperature`, `repetition_penalty`, `top_p`, post-process speed |
 
 ---
 
-## Managing Voices
+## Managing Voices (`./voices/`)
 
-### Kokoro-82M Voices & Conversational Tuning
-Kokoro includes built-in voice style packs that are automatically downloaded into `./.cache/huggingface/hub/` on first use:
-- **Casual / Conversational Voices (Recommended to avoid "narration" vibe)**:
-  - Female: **`af_bella`** (warm & natural), **`af_sarah`** (friendly everyday), **`af_sky`** (upbeat & informal), **`af_nicole`** (soft/relaxed)
-  - Male: **`am_michael`** (casual everyday conversational), **`am_eric`** (warm & friendly), **`am_puck`** (expressive/playful)
-- **Audiobook / Narration Voices**:
-  - `af_heart` (default formal narrator), `am_adam`, `bf_emma`
-- **Voice Blending**:
-  - Kokoro natively supports mixing voice vectors with commas (e.g., `"voice": "af_bella,af_sky"` or `"bf_alice,bf_lily"`).
-  - Mixing voices breaks the repetitive, stiff narrator cadence and introduces natural conversational micro-inflections.
-  - **Curated Presets**:
-    - *American*: Casual Female (`af_bella,af_sky`), Everyday (`af_sarah,af_bella`), Soft (`af_nicole,af_bella`), Casual Male (`am_michael,am_eric`), Expressive Male (`am_michael,am_puck`).
-    - *British Female*: Casual British (`bf_alice,bf_lily`), Elegant & Relaxed (`bf_emma,bf_alice`), Warm & Gentle (`bf_isabella,bf_alice`), Soft RP (`bf_alice,bf_alice,bf_emma`).
-- **Other Voices**:
-  - British: `bf_alice`, `bf_lily`, `bm_george`, `bm_lewis`, `bm_daniel`
-  - International: Japanese (`jf_alpha`, `jm_kumo`), Mandarin (`zf_xiaobei`, `zm_yunjian`), Hindi (`hf_alpha`, `hm_omega`), Spanish, French, Italian, Portuguese.
+Place reference audio files in `./voices/` and click **🔄 Refresh voices/ folder** in the UI:
+- **Chatterbox (v3 & Turbo):** Uses only the audio clip (no transcript needed). Note that Turbo requires clips longer than 5 seconds.
+- **Qwen3-TTS Base:** Benefits from an exact transcript stored in `voices/samples.json`, a companion `.txt` file (`my_voice.txt` next to `my_voice.wav`), or auto-transcribed locally with Whisper (`mlx-community/whisper-small-mlx`).
 
-#### 💡 How to Make Kokoro Sound Casual & Conversational:
-1. **Increase Speed to 1.1x – 1.15x**: Narrator cadence is ~1.0x with elongated pauses; conversational English is naturally faster.
-2. **Use Conversational Punctuation**:
-   - Use ellipses (`...`) for casual pauses and hesitations instead of formal periods.
-   - Use em-dashes (`—`) or hyphens for conversational interruptions and asides.
-   - Use question marks (`?`) for natural rising intonation.
-3. **Use Contractions & Informal Phrasing**:
-   - Use *"it's"*, *"don't"*, *"I'm"*, *"we'll"* instead of formal uncontracted forms.
-   - Add conversational markers (*"Hey,"*, *"So... honestly,"*, *"Well,"*).
-
-### CosyVoice 3 Voices & Transcripts
-CosyVoice 3 conditions voice timbre on reference audio clips placed in `./voices/` or uploaded in the UI.
-
-1. **Central `voices/samples.json` (Recommended)**:
-   ```json
-   {
-     "man-1.wav": "We're doing something fun today, I think...",
-     "another_voice.wav": "Hello, welcome to this podcast..."
-   }
-   ```
-2. **Companion `.txt` Files**: Drop a `.txt` file with the same base name next to the audio:
-   ```text
-   voices/
-   ├── my_voice.wav
-   └── my_voice.txt   # Contains the transcript
-   ```
+Example `voices/samples.json`:
+```json
+{
+  "speaker_a.wav": "Exact words spoken in the reference clip."
+}
+```
 
 ---
 
@@ -124,70 +90,43 @@ curl -X POST http://localhost:7860/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
     "model": "kokoro",
-    "input": "Hello from Kokoro running locally on Apple Silicon!",
-    "voice": "af_heart",
-    "speed": 1.0,
+    "input": "Hello from Kokoro running locally!",
+    "voice": "af_bella,af_sky",
+    "speed": 1.1,
     "response_format": "wav"
   }' \
   --output kokoro_output.wav
 ```
 
-#### CosyVoice 3 Voice-Cloning Synthesis
+#### Chatterbox v3 Synthesis
 ```bash
 curl -X POST http://localhost:7860/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "cosy-voice",
-    "input": "Hello from CosyVoice 3 running on MLX!",
-    "voice": "qtc-1.wav",
+    "model": "chatterbox-v3",
+    "input": "Hello from Chatterbox Multilingual v3!",
+    "voice": "speaker_a.wav",
+    "lang_code": "en",
+    "cfg_weight": 0.35,
+    "exaggeration": 0.4,
     "response_format": "wav"
   }' \
-  --output cosy_output.wav
+  --output chatterbox_output.wav
 ```
 
-### Health Check (`GET /health`)
-```bash
-curl http://localhost:7860/health
-```
-
-Example response:
-```json
-{
-  "status": "healthy",
-  "default_model": "cosy-voice",
-  "models": {
-    "cosy_voice": {
-      "id": "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
-      "loaded": false
-    },
-    "kokoro": {
-      "id": "mlx-community/Kokoro-82M-bf16",
-      "loaded": false
-    }
-  },
-  "preset_voices": ["qtc-1.wav"],
-  "kokoro_voices_count": 41,
-  "cache_dir": ".../.cache",
-  "gradio_cache_dir": ".../.cache/gradio",
-  "gradio_cache_size": "0 B"
-}
-```
+### Health, Memory & Cache Endpoints
+- **Health Check:** `GET /health`
+- **Flush Loaded Models & MLX Memory:** `POST /v1/memory/flush`
+- **Clear Gradio Upload Cache:** `POST /v1/cache/gradio/clear`
 
 ---
 
-## Cache Structure & Isolation
-All temporary data, downloaded models, and audio files are strictly isolated within the project directory:
+## Cache Structure
+All model downloads and temporary files are isolated inside `./.cache/`:
 ```text
 .cache/
-├── huggingface/hub/    # Model weights & Kokoro voice safetensors
-├── gradio/             # Web UI temporary audio files
+├── huggingface/hub/    # Model weights & tokenizers
+├── gradio/             # Web UI temporary audio uploads/outputs
 ├── torch/              # PyTorch cache
-└── uploads/            # Processed uploaded voice files
+└── uploads/            # Processed uploaded files
 ```
-
-### Clearing the Gradio Cache
-- **In the Web UI**: Under the *Server & Cache Information* accordion, click **🗑️ Clear Gradio Cache**.
-- **Via API**:
-  ```bash
-  curl -X POST http://localhost:7860/v1/cache/gradio/clear
-  ```

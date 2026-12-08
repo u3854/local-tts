@@ -1,4 +1,4 @@
-"""Configuration and cache isolation for CosyVoice server."""
+"""Configuration and cache isolation for Local TTS server."""
 
 import os
 from pathlib import Path
@@ -60,7 +60,7 @@ QWEN3_TTS_MODEL_ID = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
 KOKORO_MODEL_ID = "mlx-community/Kokoro-82M-bf16"
 CHATTERBOX_V3_MODEL_ID = "mlx-community/chatterbox-multilingual-v3"
 CHATTERBOX_TURBO_MODEL_ID = "mlx-community/chatterbox-turbo-fp16"
-WHISPER_MODEL_ID = "/Users/ushnaksaha/.cache/huggingface/hub/models--mlx-community--whisper-small-mlx"
+WHISPER_MODEL_ID = "mlx-community/whisper-small-mlx"
 DEFAULT_MODEL_ID = QWEN3_TTS_MODEL_ID
 DEFAULT_KOKORO_VOICE = "af_heart"
 DEFAULT_QWEN3_SPEAKER = "Ryan"
@@ -263,8 +263,19 @@ def is_chatterbox_turbo_model(name_or_id: str) -> bool:
 
 
 def resolve_hf_cache_model_path(model_path_or_id: str) -> str:
-    """Resolve a Hugging Face cache repo directory (models--org--repo) to its snapshot dir."""
+    """Resolve a Hugging Face repo ID or cache directory (models--org--repo) to its local snapshot dir if cached."""
     candidate = Path(model_path_or_id).expanduser()
+
+    # Check local ./.cache/huggingface/hub first when given an org/repo ID
+    if (
+        not candidate.exists()
+        and not model_path_or_id.startswith(("/", ".", "~"))
+        and "/" in model_path_or_id
+    ):
+        cached_repo_dir = HF_CACHE_DIR / "hub" / f"models--{model_path_or_id.replace('/', '--')}"
+        if cached_repo_dir.is_dir():
+            candidate = cached_repo_dir
+
     if (candidate / "config.json").is_file():
         return str(candidate)
 
