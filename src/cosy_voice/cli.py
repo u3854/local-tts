@@ -112,6 +112,8 @@ def main():
 
     demo.dev_mode = False
     demo.show_error = True
+    demo.max_file_size = None
+    demo.ssr_mode = False
     demo.server_name = host
     demo.server_port = args.port
     demo.validate_queue_settings()

@@ -940,4 +940,9 @@ def create_app(
             logger.exception("OpenAI API synthesis error")
             raise HTTPException(status_code=500, detail=str(e))
 
+    if not hasattr(demo, "max_file_size"):
+        demo.max_file_size = None
+    if not hasattr(demo, "ssr_mode"):
+        demo.ssr_mode = False
+
     return demo
