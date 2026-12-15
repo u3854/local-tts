@@ -13,7 +13,7 @@ A self-contained local Text-to-Speech (TTS) web UI and OpenAI-compatible API ser
 ## Features
 - **Apple Silicon Acceleration**: Native MLX inference via `mlx-audio`.
 - **Multi-Architecture UI & API**: Switch between Qwen3-TTS, Kokoro-82M, and Chatterbox (v3 / Turbo) in the Gradio interface or per request via `POST /v1/audio/speech`.
-- **Strict Local Cache (`./.cache`)**: Model weights, tokenizers, uploads, and Gradio temporary files stay inside the repository's `.cache/` directory instead of polluting `~/.cache` or `/tmp`.
+- **Separated Caches (`~/.cache/huggingface` + `./.cache`)**: Shared Hugging Face model weights live in `~/.cache/huggingface` (overridable via `HF_HOME`), while uploads, PyTorch cache, and Gradio temporary audio files stay isolated inside the repository's `.cache/` directory.
 - **Memory & Cache Controls**: Unload cached models and clear MLX Metal buffers (`🧹 Flush Model Memory` / `POST /v1/memory/flush`) and clear temporary Gradio files (`🗑️ Clear Gradio Cache` / `POST /v1/cache/gradio/clear`).
 - **OpenAI-Compatible Speech API**: `POST /v1/audio/speech` supporting `wav`, `flac`, and `ogg` outputs.
 - **Preset Voice Management**: Drop reference clips (`.wav`, `.mp3`, `.flac`, `.m4a`, `.ogg`) into `./voices/` (with optional transcripts in `voices/samples.json` or companion `.txt` files for Qwen3-TTS Base).
@@ -122,10 +122,12 @@ curl -X POST http://localhost:7860/v1/audio/speech \
 ---
 
 ## Cache Structure
-All model downloads and temporary files are isolated inside `./.cache/`:
+Hugging Face model weights are stored in the centralized `~/.cache/huggingface/` directory (overridable via `HF_HOME`) so they can be shared across local tools, while uploads and temporary files remain isolated inside `./.cache/`:
 ```text
+~/.cache/huggingface/
+└── hub/                # Shared model weights & tokenizers
+
 .cache/
-├── huggingface/hub/    # Model weights & tokenizers
 ├── gradio/             # Web UI temporary audio uploads/outputs
 ├── torch/              # PyTorch cache
 └── uploads/            # Processed uploaded files

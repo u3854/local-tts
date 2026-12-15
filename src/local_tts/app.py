@@ -17,6 +17,7 @@ from .config import (
     DEFAULT_KOKORO_VOICE,
     DEFAULT_QWEN3_SPEAKER,
     GRADIO_CACHE_DIR,
+    HF_CACHE_DIR,
     KOKORO_VOICE_CHOICES,
     QWEN3_TTS_LANGUAGES,
     QWEN3_TTS_MODEL_CHOICES,
@@ -363,10 +364,10 @@ def create_app(
 
         with gr.Column(elem_classes=["header-box"]):
             gr.Markdown(
-                """
+                f"""
                 # 🎙️ MLX Local TTS Server
                 **Apple Silicon MLX Acceleration** • **Qwen3-TTS (0.6B / 1.7B)** • **Kokoro-82M (bf16)** • **Chatterbox (v3 / Turbo)**
-                *All model weights, uploads, and temporary files are cached strictly in `./.cache`.*
+                *Model weights are cached in `{HF_CACHE_DIR}`; uploads and temporary audio files stay in `./.cache`.*
                 """
             )
 
@@ -630,7 +631,8 @@ def create_app(
                           - `Kokoro-82M`: `{kokoro_engine.model_id}`
                           - `Chatterbox`: `{chatterbox_engine.model_id}`
                         - **Default Model:** `{manager.default_model}`
-                        - **Local Cache:** `{CACHE_DIR}`
+                        - **HF Model Cache:** `{HF_CACHE_DIR}`
+                        - **Local App Cache:** `{CACHE_DIR}`
                         - **Voices Directory:** `{VOICES_DIR}`
                         - **Sample Rate:** `24 kHz`
                         - **OpenAI Compatible:** `POST /v1/audio/speech`
@@ -801,6 +803,7 @@ def create_app(
             "preset_voices": qwen3_engine.list_preset_voices(),
             "kokoro_voices_count": len(KOKORO_VOICE_CHOICES),
             "cache_dir": str(CACHE_DIR),
+            "hf_cache_dir": str(HF_CACHE_DIR),
             "gradio_cache_dir": str(GRADIO_CACHE_DIR),
             "gradio_cache_size": format_bytes(get_dir_size(GRADIO_CACHE_DIR)),
         }

@@ -6,7 +6,9 @@ from pathlib import Path
 # Project paths
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 CACHE_DIR = PROJECT_ROOT / ".cache"
-HF_CACHE_DIR = CACHE_DIR / "huggingface"
+HF_CACHE_DIR = Path(
+    os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface")
+).expanduser()
 TORCH_CACHE_DIR = CACHE_DIR / "torch"
 GRADIO_CACHE_DIR = CACHE_DIR / "gradio"
 UPLOADS_CACHE_DIR = CACHE_DIR / "uploads"
@@ -23,7 +25,7 @@ for directory in [
 ]:
     directory.mkdir(parents=True, exist_ok=True)
 
-# Enforce environment variables so all libraries use the local .cache
+# Enforce environment variables: shared ~/.cache/huggingface for HF models, ./.cache for app/temp caches
 os.environ["HF_HOME"] = str(HF_CACHE_DIR)
 os.environ["TRANSFORMERS_CACHE"] = str(HF_CACHE_DIR / "transformers")
 os.environ["HF_HUB_CACHE"] = str(HF_CACHE_DIR / "hub")
@@ -266,7 +268,7 @@ def resolve_hf_cache_model_path(model_path_or_id: str) -> str:
     """Resolve a Hugging Face repo ID or cache directory (models--org--repo) to its local snapshot dir if cached."""
     candidate = Path(model_path_or_id).expanduser()
 
-    # Check local ./.cache/huggingface/hub first when given an org/repo ID
+    # Check Hugging Face hub cache first when given an org/repo ID
     if (
         not candidate.exists()
         and not model_path_or_id.startswith(("/", ".", "~"))

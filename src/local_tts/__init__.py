@@ -1,6 +1,6 @@
 """Local TTS Server package (Qwen3-TTS, Kokoro-82M & Chatterbox)."""
 
-# Import config first so local ./.cache environment variables are set before
+# Import config first so cache environment variables are set before
 # gradio, mlx_audio, or huggingface_hub freeze cache paths at import time.
 from .config import (
     CACHE_DIR,
@@ -11,6 +11,7 @@ from .config import (
     DEFAULT_MODEL_ID,
     DEFAULT_PORT,
     DEFAULT_QWEN3_SPEAKER,
+    HF_CACHE_DIR,
     KOKORO_MODEL_ID,
     QWEN3_TTS_MODEL_ID,
     VOICES_DIR,
@@ -33,6 +34,7 @@ __all__ = [
     "create_app",
     "main",
     "CACHE_DIR",
+    "HF_CACHE_DIR",
     "VOICES_DIR",
     "DEFAULT_MODEL_ID",
     "QWEN3_TTS_MODEL_ID",
